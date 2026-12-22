@@ -263,6 +263,19 @@ pub fn preview(v: &Video, t: f64, s: &Settings, c: &AtomicBool) -> Result<image:
 pub fn key(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+/// Publish a complete file or nothing, so an interrupted write leaves no partial cache.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("Cache path has no parent")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+/// A missing or damaged cache entry is None and gets rebuilt.
+fn read_cache<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
 pub fn video_cache(v: &Video) -> Result<PathBuf> {
     let meta = fs::metadata(&v.path)?;
     let id = key(format!(
@@ -286,11 +299,14 @@ pub fn sample(v: &Video, s: &Settings, c: &AtomicBool) -> Result<Vec<Frame>> {
     let dir = video_cache(v)?.join(format!("frames-{}-pts-v1", s.fps));
     fs::create_dir_all(&dir)?;
     let manifest = dir.join("manifest.json");
-    if manifest.exists() {
-        let f: Vec<Frame> = serde_json::from_slice(&fs::read(&manifest)?)?;
+    if let Some(f) = read_cache::<Vec<Frame>>(&manifest) {
         if f.iter().all(|f| f.path.exists()) {
             return Ok(f);
         }
+    }
+    // FFmpeg rewrites frames in place; a stale manifest must not vouch for them.
+    if manifest.exists() {
+        fs::remove_file(&manifest)?;
     }
     let mut cmd = command(&s.ffmpeg);
     cmd.args(["-hide_banner","-y","-i"]).arg(&v.path).args(["-map","0:v:0","-an","-vf",&format!("setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gte(t-prev_selected_t,{})',showinfo",1./s.fps as f64),"-fps_mode","vfr"]).arg(dir.join("%08d.png"));
@@ -346,7 +362,7 @@ pub fn sample(v: &Video, s: &Settings, c: &AtomicBool) -> Result<Vec<Frame>> {
     if frames.is_empty() || frames.iter().any(|f| !f.path.exists()) {
         bail!("Frame/PTS manifest mismatch");
     }
-    fs::write(manifest, serde_json::to_vec(&frames)?)?;
+    write_atomic(&manifest, &serde_json::to_vec(&frames)?)?;
     Ok(frames)
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -651,19 +667,19 @@ pub fn pipeline(
         img.write_to(&mut png, image::ImageFormat::Png)?;
         let hash = key(png.get_ref());
         let crop = cropdir.join(format!("{hash}.png"));
-        if !crop.exists() {
-            fs::write(&crop, png.into_inner())?;
+        if fs::read(&crop).map_or(true, |old| old != *png.get_ref()) {
+            write_atomic(&crop, png.get_ref())?;
         }
         let id = key(format!("{}:{hash}:{}", ocr.identity(), s.ocr_cache_settings()).as_bytes());
         let cache = resultdir.join(format!("{id}.json"));
         let r = if s.fast && previous.as_ref().is_some_and(|(h, _)| h == &hash) {
             previous.as_ref().unwrap().1.clone()
-        } else if cache.exists() {
-            serde_json::from_slice(&fs::read(&cache)?)?
+        } else if let Some(r) = read_cache(&cache) {
+            r
         } else {
             let r = ocr.recognize(&crop, c)?;
             check(c)?;
-            fs::write(cache, serde_json::to_vec(&r)?)?;
+            write_atomic(&cache, &serde_json::to_vec(&r)?)?;
             r
         };
         previous = Some((hash, r.clone()));

@@ -93,6 +93,28 @@ fn mock_video_to_srt_and_cache() -> anyhow::Result<()> {
     )?;
     assert_eq!(again.calls, 0);
     assert_eq!(cached.len(), rows.len());
+    // Damaged cache files (interrupted write) are rebuilt instead of failing forever.
+    std::fs::write(frames[0].path.with_file_name("manifest.json"), "[{")?;
+    assert_eq!(sample(&v, &s, &cancel)?.len(), 3);
+    let root = video_cache(&v)?;
+    for name in ["ocr", "crops"] {
+        for entry in std::fs::read_dir(root.join(name))? {
+            std::fs::write(entry?.path(), "")?;
+        }
+    }
+    let mut repaired = Mock { calls: 0 };
+    let rebuilt = pipeline(
+        &v,
+        &frames,
+        Region::default(),
+        &s,
+        &mut repaired,
+        &cancel,
+        |_, _| {},
+    )?;
+    assert_eq!(repaired.calls, mock.calls);
+    assert_eq!(rebuilt.len(), rows.len());
+    assert!(image::open(&rebuilt[0].crop).is_ok());
     export(&dir.join("out.json"), &rows)?;
     export(&dir.join("out.txt"), &rows)?;
     Ok(())
