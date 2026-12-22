@@ -99,6 +99,12 @@ pub struct Settings {
     pub vl_python: String,
     pub vl_max_pixels: u32,
     pub vl_max_tokens: u32,
+    /// Paddle only. Omitted while off so existing OCR cache keys stay valid.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub detect_text: bool,
+    /// White text with a colored outline only. Omitted while off, like `detect_text`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outlined_only: bool,
     pub python: String,
     pub worker: String,
     pub ffmpeg: String,
@@ -134,7 +140,7 @@ impl Settings {
         serde_json::to_string(&s).expect("settings serialization")
     }
     pub fn worker_signature(&self) -> String {
-        serde_json::json!({"model":self.model,"python":self.python_executable(),"worker":self.worker,"device":self.device,"revision":self.revision,"pixels":self.vl_max_pixels,"tokens":self.vl_max_tokens}).to_string()
+        serde_json::json!({"model":self.model,"python":self.python_executable(),"worker":self.worker,"device":self.device,"revision":self.revision,"pixels":self.vl_max_pixels,"tokens":self.vl_max_tokens,"detect":self.detect_text,"outlined":self.outlined_only}).to_string()
     }
 }
 impl Default for Settings {
@@ -144,6 +150,8 @@ impl Default for Settings {
             vl_python: ".venv-vl/Scripts/python.exe".into(),
             vl_max_pixels: 1003520,
             vl_max_tokens: 512,
+            detect_text: false,
+            outlined_only: false,
             python: if Path::new(".venv/Scripts/python.exe").exists() {
                 ".venv/Scripts/python.exe".into()
             } else {
@@ -433,7 +441,7 @@ impl Worker {
             info: serde_json::Value::Null,
         };
         w.info = w.rpc(
-            serde_json::json!({"op":"init","model":s.model,"revision":s.revision,"device":s.device,"max_pixels":s.vl_max_pixels,"max_new_tokens":s.vl_max_tokens}),
+            serde_json::json!({"op":"init","model":s.model,"revision":s.revision,"device":s.device,"max_pixels":s.vl_max_pixels,"max_new_tokens":s.vl_max_tokens,"detect":s.detect_text && s.model == PADDLE_MODEL,"outlined_only":s.outlined_only}),
             c,
             1800,
         )?;
@@ -495,7 +503,8 @@ impl OcrBackend for Worker {
         Ok(serde_json::from_value(self.rpc(
             serde_json::json!({"op":"ocr","image":fs::canonicalize(image)?}),
             c,
-            120,
+            // A repetition loop plus its block-by-block retry takes ~40s per generation.
+            600,
         )?)?)
     }
 }

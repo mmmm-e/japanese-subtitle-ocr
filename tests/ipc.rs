@@ -94,6 +94,16 @@ fn model_runtime_and_cache_identity_are_isolated() -> anyhow::Result<()> {
     assert_ne!(w.identity(), manga_id);
     let paddle_id = w.identity();
     drop(w);
+    let mut detecting = paddle.clone();
+    assert!(!detecting.ocr_cache_settings().contains("detect_text"));
+    detecting.detect_text = true;
+    assert!(detecting.ocr_cache_settings().contains("detect_text"));
+    assert_ne!(detecting.worker_signature(), paddle.worker_signature());
+    let mut outlined = paddle.clone();
+    assert!(!outlined.ocr_cache_settings().contains("outlined_only"));
+    outlined.outlined_only = true;
+    assert!(outlined.ocr_cache_settings().contains("outlined_only"));
+    assert_ne!(outlined.worker_signature(), paddle.worker_signature());
     let changed = Settings {
         vl_max_pixels: 501760,
         ..paddle

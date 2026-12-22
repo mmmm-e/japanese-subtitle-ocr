@@ -526,7 +526,7 @@ impl Studio {
                     }
                 }
             });
-            if self.show_setting_help {ui.small(if self.settings.model==PADDLE_MODEL {"컬러·여러 줄 영역을 시험할 수 있습니다. CPT보다 느릴 수 있으며 결과 검토가 필요합니다."}else{"가벼운 일본어 인식 모델입니다. 한 줄에 가까운 영역으로 시험하세요. 내부에서 회색조로 변환합니다."});}
+            if self.show_setting_help {ui.small(if self.settings.model==PADDLE_MODEL {"컬러·여러 줄 영역을 시험할 수 있습니다. CPT보다 느릴 수 있으며 결과 검토가 필요합니다."}else{"가벼운 일본어 인식 모델입니다. 세로 자막 튜닝 모델(models 폴더)이 있으면 영역 안의 글자를 자동 검출해 읽으므로 영역을 넉넉히 잡아도 됩니다. 없으면 한 줄에 가까운 영역으로 시험하세요."});}
             egui::ComboBox::from_label("처리 장치").selected_text(match self.settings.device.as_str(){"cuda"=>"NVIDIA GPU (CUDA)","cpu"=>"CPU",_=>"자동 · GPU 우선"}).show_ui(ui,|ui| {
                 for (id,label) in [("auto","자동 · GPU 우선"),("cuda","NVIDIA GPU (CUDA)"),("cpu","CPU")] {ui.selectable_value(&mut self.settings.device,id.into(),label);}
             });
@@ -545,6 +545,7 @@ impl Studio {
                 ui.add(egui::Slider::new(&mut self.settings.vl_max_pixels,65536..=1605632).text("픽셀 면적"));
                 ui.horizontal_wrapped(|ui| {for (value,label) in [(501760,"0.5MP 절약"),(1003520,"1.0MP 기본"),(1605632,"1.6MP 세밀")]{if ui.small_button(label).clicked(){self.settings.vl_max_pixels=value;}}});
                 guide::hint(ui,"pixels",self.show_setting_help);
+                ui.checkbox(&mut self.settings.detect_text,"글자 영역 자동 검출 후 인식");guide::hint(ui,"detect",self.show_setting_help);
                 ui.add_space(6.);
                 ui.add(egui::Slider::new(&mut self.settings.vl_max_tokens,16..=1024).text("출력 상한 (토큰)"));
                 guide::hint(ui,"tokens",self.show_setting_help);
@@ -554,6 +555,8 @@ impl Studio {
                     self.status="권장 시작값을 적용했습니다. 같은 장면에서 시험 인식하고, 유지하려면 설정 저장을 누르세요.".into();
                 }
             }
+            ui.separator();ui.strong("읽을 글자 고르기");
+            ui.checkbox(&mut self.settings.outlined_only,"테두리 있는 흰 글자만 인식");guide::hint(ui,"outline",self.show_setting_help);
             ui.separator();ui.strong("이미지 전처리");
             ui.small("기본은 원본 컬러입니다. 한 항목씩 바꾸며 같은 장면을 시험하세요.");
             ui.checkbox(&mut self.settings.upscale,"이미지 2배 확대");guide::hint(ui,"upscale",self.show_setting_help);
