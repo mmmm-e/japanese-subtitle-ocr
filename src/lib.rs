@@ -833,3 +833,5 @@ pub mod guide;
 pub mod temporal;
 
 pub mod ass;
+
+pub mod batch;

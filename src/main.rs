@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
+mod batch_ui;
 use japanese_subtitle_ocr::guide::{self, Topic};
 use japanese_subtitle_ocr::playback::{subtitle_text_lane, PlaybackEvent, Player};
 use japanese_subtitle_ocr::*;
@@ -16,6 +17,9 @@ use std::{
 
 enum Job {
     Noop,
+    PickBatchFolder(bool),
+    ScanBatch(PathBuf, PathBuf, batch::Format),
+    Batch(Box<batch::Request>, Arc<AtomicBool>),
     Open(PathBuf, Settings),
     Init(Settings),
     Test(Video, f64, Region, Settings),
@@ -27,6 +31,9 @@ enum Job {
     MergeSelected(Vec<Segment>, Vec<usize>),
 }
 enum Event {
+    BatchFolder(bool, Option<PathBuf>),
+    BatchPlan(batch::Plan),
+    BatchUpdate(batch::Event),
     Video(Video),
     Image(image::DynamicImage),
     Info(String),
@@ -43,6 +50,55 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
     for job in rx {
         let result = (|| -> anyhow::Result<()> {
             match job {
+                Job::PickBatchFolder(input) => {
+                    let path = rfd::FileDialog::new()
+                        .set_title(if input {
+                            "하위 영상을 검색할 입력 폴더"
+                        } else {
+                            "자막을 저장할 출력 폴더"
+                        })
+                        .pick_folder();
+                    tx.send(Event::BatchFolder(input, path))?;
+                }
+                Job::ScanBatch(input, output, format) => {
+                    let plan = batch::scan(&input, &output, format, &cancel)?;
+                    tx.send(Event::Info(format!(
+                        "영상 {}개를 찾았습니다. 공통 영역과 저장 위치를 확인하고 시작하세요.",
+                        plan.items.len()
+                    )))?;
+                    tx.send(Event::BatchPlan(plan))?;
+                }
+                Job::Batch(request, stop) => {
+                    // Release the interactive worker before creating a resident batch worker.
+                    worker = None;
+                    signature.clear();
+                    let report = batch::run(
+                        &request,
+                        &cancel,
+                        &stop,
+                        || {
+                            let w = Worker::start(&request.settings, &cancel)?;
+                            tx.send(Event::Device(format!(
+                                "실제 장치: {} | {}",
+                                w.info["device"].as_str().unwrap_or("확인 중"),
+                                w.info["gpu"].as_str().unwrap_or("CPU")
+                            )))?;
+                            tx.send(Event::Details(serde_json::to_string_pretty(&w.info)?))?;
+                            Ok(Box::new(w))
+                        },
+                        |event| {
+                            let _ = tx.send(Event::BatchUpdate(event));
+                        },
+                    )?;
+                    let report_dir = std::path::Path::new(".cache");
+                    if std::fs::create_dir_all(report_dir).is_ok() {
+                        let _ = std::fs::write(
+                            report_dir.join("batch-last-report.json"),
+                            serde_json::to_vec_pretty(&report)?,
+                        );
+                    }
+                    tx.send(Event::Device("일괄 처리 워커가 종료되었습니다. 다음 인식 요청 때 모델을 다시 준비합니다.".into()))?;
+                }
                 Job::Merge(rows) => {
                     let report = temporal::merge_repeated_segments(&rows, &cancel)?;
                     tx.send(Event::Info(format!("연속 중복 정리 완료: {}개 → {}개. 후보가 다른 {}개 구간은 검토하세요. 이미지 근거를 확보하지 못한 경우는 자동 통합하지 않았습니다.",rows.len(),report.segments.len(),report.uncertain)))?;
@@ -169,6 +225,7 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
 }
 struct Studio {
     settings: Settings,
+    batch: batch_ui::BatchUi,
     video: Option<Video>,
     texture: Option<egui::TextureHandle>,
     region: Region,
@@ -189,6 +246,7 @@ struct Studio {
     diagnostic: Option<u32>,
     player: Player,
     pending_results: Option<PathBuf>,
+    pending_batch_scan: bool,
     playing: bool,
     player_loaded: bool,
     scrubbing: bool,
@@ -235,6 +293,7 @@ impl Studio {
         thread::spawn(move || service(jobs, events, c));
         let mut app = Self {
             settings,
+            batch: batch_ui::BatchUi::default(),
             video: None,
             texture: None,
             region: Region::default(),
@@ -256,6 +315,7 @@ impl Studio {
             export_format: 0,
             player: Player::new(),
             pending_results: None,
+            pending_batch_scan: false,
             playing: false,
             player_loaded: false,
             scrubbing: false,
@@ -276,6 +336,24 @@ impl Studio {
         while let Some(arg) = args.next() {
             if arg == "--results" {
                 app.pending_results = args.next().map(PathBuf::from);
+            } else if arg == "--batch-input" {
+                app.batch.input = args
+                    .next()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                app.batch.open = true;
+                app.pending_batch_scan = true;
+            } else if arg == "--batch-output" {
+                app.batch.output = args
+                    .next()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                app.batch.open = true;
+                app.pending_batch_scan = true;
+            } else if arg == "--batch" {
+                app.batch.open = true;
             } else if arg == "--dual" {
                 app.set_dual(true);
             } else if arg == "--guide-settings" {
@@ -388,7 +466,7 @@ impl Studio {
         if self.busy {
             return;
         }
-        if matches!(&job, Job::Open(..)) {
+        if matches!(&job, Job::Open(..) | Job::Batch(..)) {
             self.guide_open = false;
             self.stop_playback();
         }
@@ -403,6 +481,7 @@ impl Studio {
         if self.tx.send(job).is_err() {
             self.status = "작업 스레드에 연결하지 못했습니다. 프로그램을 다시 실행하세요.".into();
             self.busy = false;
+            self.batch.active = false;
         }
     }
     fn actions_ui(&mut self, ui: &mut egui::Ui) {
@@ -653,10 +732,15 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.batch.active && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.batch.request_close();
+            self.status = "현재 영상의 자막을 저장한 뒤 프로그램을 종료합니다.".into();
+        }
         if let Some(frames) = self
             .diagnostic
             .as_mut()
-            .filter(|_| !self.busy && self.pending_results.is_none())
+            .filter(|_| !self.busy && self.pending_results.is_none() && !self.pending_batch_scan)
         {
             *frames += 1;
             if *frames == 20 {
@@ -686,6 +770,9 @@ impl eframe::App for Studio {
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::BatchFolder(input, path) => self.set_batch_folder(input, path),
+                Event::BatchPlan(plan) => self.batch.ready(plan),
+                Event::BatchUpdate(event) => self.batch_event(event),
                 Event::Video(v) => {
                     self.undo_rows = None;
                     self.pending_undo = None;
@@ -723,12 +810,33 @@ impl eframe::App for Studio {
                     self.rows = rows;
                     self.selected_rows.clear();
                 }
-                Event::Done => self.busy = false,
+                Event::Done => {
+                    self.busy = false;
+                    if self.batch.active {
+                        self.batch.active = false;
+                        if let Some(start) = self.batch.started.take() {
+                            self.batch.elapsed = start.elapsed().as_secs_f64();
+                        }
+                    }
+                    if self.batch.close_when_done {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
             }
         }
         if !self.busy {
             if let Some(path) = self.pending_results.take() {
                 self.submit(Job::Import(path));
+            }
+        }
+        if !self.busy && self.pending_batch_scan {
+            self.pending_batch_scan = false;
+            if !self.batch.input.is_empty() && !self.batch.output.is_empty() {
+                self.submit(Job::ScanBatch(
+                    PathBuf::from(&self.batch.input),
+                    PathBuf::from(&self.batch.output),
+                    self.batch.format,
+                ));
             }
         }
         let (frame, events) = self.player.poll();
@@ -785,7 +893,20 @@ impl eframe::App for Studio {
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("일본어 영상 자막 OCR Studio");
-                ui.selectable_value(&mut self.guide_open, false, "작업 화면");
+                if ui
+                    .selectable_label(!self.guide_open && !self.batch.open, "작업 화면")
+                    .clicked()
+                {
+                    self.guide_open = false;
+                    self.batch.open = false;
+                }
+                if ui
+                    .selectable_label(!self.guide_open && self.batch.open, "폴더 일괄 추출")
+                    .clicked()
+                {
+                    self.guide_open = false;
+                    self.batch.open = true;
+                }
                 ui.selectable_value(&mut self.guide_open, true, "사용 안내 · F1");
                 ui.label(model_label(&self.settings.model));
                 if ui
@@ -794,19 +915,44 @@ impl eframe::App for Studio {
                 {
                     self.choose_open();
                 }
-                if self.busy && ui.button("작업 취소").clicked() {
+                if self.batch.active {
+                    if ui
+                        .add_enabled(
+                            !self.batch.stop.load(Ordering::Relaxed),
+                            egui::Button::new("현재 영상 완료 후 중지"),
+                        )
+                        .clicked()
+                    {
+                        self.batch.stop.store(true, Ordering::Relaxed);
+                    }
+                    if self.batch.stop.load(Ordering::Relaxed) {
+                        ui.label("중지 예약됨");
+                    }
+                } else if self.busy && ui.button("작업 취소").clicked() {
                     self.cancel.store(true, Ordering::Relaxed);
                 }
                 ui.add(
-                    egui::ProgressBar::new(self.progress)
-                        .desired_width(180.)
-                        .text(format!("자막 인식 {:.0}%", self.progress * 100.)),
+                    egui::ProgressBar::new(if self.batch.active || self.batch.open {
+                        self.batch.progress()
+                    } else {
+                        self.progress
+                    })
+                    .desired_width(180.)
+                    .text(if self.batch.active || self.batch.open {
+                        format!("일괄 처리 {:.0}%", self.batch.progress() * 100.)
+                    } else {
+                        format!("자막 인식 {:.0}%", self.progress * 100.)
+                    }),
                 );
             });
         });
         if self.guide_open {
             guide::page(ctx, &mut self.guide_topic, &self.settings);
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+        if self.batch.open {
+            self.batch_page(ctx);
             return;
         }
         egui::SidePanel::right("settings")
