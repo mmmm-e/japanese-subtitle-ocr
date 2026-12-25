@@ -1,8 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
 mod batch_ui;
+#[cfg(test)]
+mod gui_tests;
+mod table;
+mod theme;
+mod translate_ui;
+use japanese_subtitle_ocr::color::{self, TextColors};
 use japanese_subtitle_ocr::guide::{self, Topic};
-use japanese_subtitle_ocr::playback::{subtitle_text_lane, PlaybackEvent, Player};
+use japanese_subtitle_ocr::history::{self, History};
+use japanese_subtitle_ocr::playback::{PlaybackEvent, Player};
+use japanese_subtitle_ocr::regions::{self, Presets};
 use japanese_subtitle_ocr::*;
 use std::{
     collections::BTreeSet,
@@ -15,7 +23,10 @@ use std::{
     thread,
 };
 
+const SETTINGS: &str = "settings.json";
 enum Job {
+    /// The program is closing.
+    Quit,
     Noop,
     PickBatchFolder(bool),
     ScanBatch(PathBuf, PathBuf, batch::Format),
@@ -28,6 +39,8 @@ enum Job {
     Import(PathBuf),
     SaveSettings(Settings),
     Merge(Vec<Segment>),
+    Colors(Vec<Segment>),
+    Doubts(Vec<Segment>),
     MergeSelected(Vec<Segment>, Vec<usize>),
 }
 enum Event {
@@ -48,6 +61,13 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
     let mut worker: Option<Worker> = None;
     let mut signature = String::new();
     for job in rx {
+        if matches!(job, Job::Quit) {
+            return;
+        }
+        let needs_model = matches!(
+            &job,
+            Job::Init(..) | Job::Test(..) | Job::Run(..) | Job::Batch(..)
+        );
         let result = (|| -> anyhow::Result<()> {
             match job {
                 Job::PickBatchFolder(input) => {
@@ -62,10 +82,7 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                 }
                 Job::ScanBatch(input, output, format) => {
                     let plan = batch::scan(&input, &output, format, &cancel)?;
-                    tx.send(Event::Info(format!(
-                        "영상 {}개를 찾았습니다. 공통 영역과 저장 위치를 확인하고 시작하세요.",
-                        plan.items.len()
-                    )))?;
+                    tx.send(Event::Info(plan.notice()))?;
                     tx.send(Event::BatchPlan(plan))?;
                 }
                 Job::Batch(request, stop) => {
@@ -104,13 +121,28 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                     tx.send(Event::Info(format!("연속 중복 정리 완료: {}개 → {}개. 후보가 다른 {}개 구간은 검토하세요. 이미지 근거를 확보하지 못한 경우는 자동 통합하지 않았습니다.",rows.len(),report.segments.len(),report.uncertain)))?;
                     tx.send(Event::Rows(report.segments))?;
                 }
+                Job::Colors(mut rows) => {
+                    color::colorize(&mut rows, color::stored_pictures, &cancel)?;
+                    let found = rows.iter().filter(|r| r.colors.is_some()).count();
+                    tx.send(Event::Info(format!(
+                        "자막 {}개 중 {found}개에 색이 있습니다. 색이 다르면 표에서 직접 고치세요.",
+                        rows.len()
+                    )))?;
+                    tx.send(Event::Rows(rows))?;
+                }
+                Job::Doubts(mut rows) => {
+                    let judged =
+                        color::examine(&mut rows, color::stored_pictures, false, true, &cancel)?;
+                    tx.send(Event::Info(doubt::notice(&rows, judged)))?;
+                    tx.send(Event::Rows(rows))?;
+                }
                 Job::MergeSelected(rows, selected) => {
                     let result = temporal::merge_selected_segments(&rows, &selected)?;
                     tx.send(Event::Info("선택한 행을 합쳤습니다. 문구가 다르면 인식 후보에서 대표 문구를 고르거나 직접 수정하세요. 되돌리기도 가능합니다.".into()))?;
                     tx.send(Event::Rows(result))?;
                 }
                 Job::SaveSettings(s) => {
-                    std::fs::write("settings.json", serde_json::to_vec_pretty(&s)?)?;
+                    s.save(SETTINGS.as_ref())?;
                     tx.send(Event::Info(
                         "설정을 저장했습니다. 다음 실행에도 유지됩니다.".into(),
                     ))?;
@@ -144,6 +176,10 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                         _ => unreachable!(),
                     };
                     let sig = s.worker_signature();
+                    // It may have ended by itself since the last job.
+                    if worker.as_mut().is_some_and(|w| !w.running()) {
+                        worker = None;
+                    }
                     if worker.is_none() || signature != sig {
                         tx.send(Event::Info(
                             "모델 준비 중… 처음에는 다운로드에 몇 분 이상 걸릴 수 있습니다.".into(),
@@ -195,20 +231,37 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                                 w.info["device"].as_str().unwrap_or("확인 중"),
                                 w.info["gpu"].as_str().unwrap_or("확인 중")
                             )))?;
-                            let mut last = std::time::Instant::now();
-                            let rows =
-                                pipeline_tracks(&v, &frames, &r, &s, w, &cancel, |p, rows| {
-                                    if last.elapsed().as_millis() > 300 || p >= 1. {
-                                        let _ = tx.send(Event::Progress(p));
-                                        let _ = tx.send(Event::Rows(rows.to_vec()));
-                                        last = std::time::Instant::now();
-                                    }
-                                })?;
-                            tx.send(Event::Info(format!(
+                            let Extraction {
+                                segments,
+                                skipped,
+                                judged,
+                            } = extract_tracks(&v, &frames, &r, &s, w, &cancel, |p, rows| {
+                                let _ = tx.send(Event::Progress(p));
+                                let _ = tx.send(Event::Rows(rows.to_vec()));
+                            })?;
+                            let mut done = format!(
                                 "추출 완료: {}개 구간입니다. 재생하며 검토한 뒤 파일로 저장하세요.",
-                                rows.len()
-                            )))?;
-                            tx.send(Event::Rows(rows))?;
+                                segments.len()
+                            );
+                            if !skipped.is_empty() {
+                                done = format!("{done}\n{}", skipped_notice(&skipped));
+                            }
+                            if let Some(judged) = judged {
+                                done = format!("{done}\n{}", doubt::notice(&segments, judged));
+                            }
+                            if s.drop_frames {
+                                done += &match delete_frames(&v) {
+                                    Ok(freed) => format!(
+                                        "\n준비용 화면 그림 {:.0}MB를 지웠습니다.",
+                                        (freed as f64 / 1e6).ceil()
+                                    ),
+                                    Err(e) => {
+                                        format!("\n준비용 화면 그림을 지우지 못했습니다: {e:#}")
+                                    }
+                                };
+                            }
+                            tx.send(Event::Info(done))?;
+                            tx.send(Event::Rows(segments))?;
                         }
                         _ => unreachable!(),
                     }
@@ -217,13 +270,229 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
             Ok(())
         })();
         if let Err(e) = result {
-            worker = None;
-            let _ = tx.send(Event::Error(format!("{e:#}")));
+            // Loading takes long, so only a failed worker is dropped, not one that was idle
+            // while a file could not be opened or saved.
+            if worker.as_ref().is_some_and(|w| !w.usable()) {
+                worker = None;
+            }
+            if needs_model && worker.is_none() {
+                let _ = tx.send(Event::Device(
+                    "OCR 작업이 종료됐습니다. 모델을 다시 준비해 재시도할 수 있습니다.".into(),
+                ));
+            }
+            let _ = tx.send(if cancel.load(Ordering::Relaxed) {
+                Event::Info("작업을 취소했습니다.".into())
+            } else {
+                Event::Error(format!("{e:#}"))
+            });
         }
         let _ = tx.send(Event::Done);
     }
 }
+/// Whether a key was just pressed while no text box or button has the keyboard. Holding it
+/// down counts once, as every jump in the video starts the player anew.
+fn shortcut(ctx: &egui::Context, wanted: egui::Key) -> bool {
+    let pressed = |i: &egui::InputState| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if *key == wanted && modifiers.is_none())
+        })
+    };
+    ctx.memory(|m| m.focused().is_none()) && ctx.input(pressed)
+}
+/// The name of a model in the narrow column of the table.
+fn short_model(id: &str) -> &str {
+    match id {
+        MODEL => "Manga OCR",
+        PADDLE_MODEL => "PaddleOCR",
+        other => other.rsplit('/').next().unwrap_or(other),
+    }
+}
+/// A time in seconds, shown shorter than it is kept.
+fn time_cell(ui: &mut egui::Ui, time: &mut f64) {
+    let exact = *time;
+    ui.add(
+        egui::DragValue::new(time)
+            .speed(0.01)
+            .range(0.0..=864000.)
+            // A third decimal while Shift makes dragging slower.
+            .custom_formatter(|t, decimals| format!("{t:.*}", (*decimals.start()).clamp(2, 3)))
+            // Tab reads the text back on the way out, which must not round an untouched time.
+            .custom_parser(move |text| {
+                let text = text.trim();
+                let untouched = (2..=3).any(|n| format!("{exact:.n$}") == text);
+                untouched.then_some(exact).or_else(|| text.parse().ok())
+            }),
+    )
+    .on_hover_text(format!(
+        "{}\n좌우로 끌거나 눌러서 바꿉니다.",
+        timestamp(exact)
+    ));
+}
+/// Buttons for the letters and the outline, and the outline width. Returns whether one changed.
+fn style_edit(ui: &mut egui::Ui, colors: &mut TextColors, usual: u16) -> bool {
+    let letter = ui
+        .color_edit_button_srgb(&mut colors.fill)
+        .on_hover_text("글자색. 눌러서 바꿉니다.");
+    let outline = ui
+        .color_edit_button_srgb(&mut colors.outline)
+        .on_hover_text("테두리색. 눌러서 바꿉니다.");
+    let mut percent = colors.width.unwrap_or(usual) as f32 / 10.;
+    // A width that was read from the picture must not change by being shown.
+    let range = percent.min(1.)..=percent.max(40.);
+    let width = ui
+        .add(
+            egui::DragValue::new(&mut percent)
+                .speed(0.1)
+                .range(range)
+                .max_decimals(1)
+                .suffix("%"),
+        )
+        .on_hover_text("테두리 굵기(글자 높이에 대한 비율). 좌우로 끌거나 눌러서 바꿉니다.");
+    if width.changed() {
+        colors.width = Some((percent * 10.).round() as u16);
+    }
+    letter.changed() || outline.changed() || width.changed()
+}
+/// What to do with the emphasised words of a row.
+enum AccentEdit {
+    Recolor(TextColors, TextColors),
+    Remove(usize),
+    Add(std::ops::Range<usize>),
+}
+/// Lists the emphasised words of a row below its text.
+fn accent_cell(
+    ui: &mut egui::Ui,
+    row: &Segment,
+    selection: Option<std::ops::Range<usize>>,
+    usual: u16,
+) -> Option<AccentEdit> {
+    if row.accents.is_empty() && selection.is_none() {
+        return None;
+    }
+    let mut result = None;
+    ui.vertical(|ui| {
+        ui.spacing_mut().interact_size.x = 20.;
+        ui.spacing_mut().item_spacing.x = 4.;
+        for (index, accent) in row.accents.iter().enumerate() {
+            ui.push_id(index, |ui| {
+                ui.horizontal(|ui| {
+                    let mut colors = accent.colors;
+                    let usual = row.colors.and_then(|c| c.width).unwrap_or(usual);
+                    if style_edit(ui, &mut colors, usual) {
+                        result = Some(AccentEdit::Recolor(accent.colors, colors));
+                    }
+                    if row.text.contains(&accent.text) {
+                        ui.small(&accent.text);
+                    } else {
+                        ui.small(egui::RichText::new(format!("{} (문구에 없음)", accent.text)).color(ui.visuals().warn_fg_color))
+                            .on_hover_text("문구가 바뀌어 저장할 때 이 색을 넣지 않습니다. 위 칸에서 글자를 드래그해 고른 뒤 ‘고른 글자 강조’를 누르세요.");
+                    }
+                    if ui.small_button("×").on_hover_text("이 강조색 지우기").clicked() {
+                        result = Some(AccentEdit::Remove(index));
+                    }
+                });
+            });
+        }
+        let marked = color::spans(&row.text, &row.accents);
+        let marked = |r: &std::ops::Range<usize>| marked.iter().any(|m| m.0 == *r && m.1.is_some());
+        if let Some(range) = selection.filter(|r| !marked(r)) {
+            if ui
+                .small_button("고른 글자 강조")
+                .on_hover_text("드래그해 고른 글자에 다른 색을 넣습니다.")
+                .clicked()
+            {
+                result = Some(AccentEdit::Add(range));
+            }
+        }
+    });
+    result
+}
+/// Byte range selected in a text box, without surrounding spaces and within one line.
+fn selected_words(ui: &egui::Ui, id: egui::Id, text: &str) -> Option<std::ops::Range<usize>> {
+    let range = egui::TextEdit::load_state(ui.ctx(), id)?
+        .cursor
+        .char_range()?;
+    let (a, b) = (range.primary.index, range.secondary.index);
+    let byte = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let (start, end) = (byte(a.min(b)), byte(a.max(b)));
+    let line = text[start..end].trim_start();
+    let start = end - line.len();
+    let line = line.lines().next()?.trim_end();
+    (!line.is_empty()).then(|| start..start + line.len())
+}
+/// The subtitle over the video, with emphasised words in their own colours. With a border width
+/// only the words with that outline show, in its colour, to be drawn around the letters.
+fn overlay_text(
+    rows: &[Segment],
+    time: f64,
+    lane: SubtitleLane,
+    size: f32,
+    borders: &ass::Borders,
+    border: Option<f32>,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    for row in shown(rows, time, lane) {
+        let format = |accent: Option<usize>| {
+            let own = accent.map(|i| row.accents[i].colors).or(row.colors);
+            let own = own.unwrap_or_default();
+            let [r, g, b] = if border.is_some() {
+                own.outline
+            } else {
+                own.fill
+            };
+            let hidden = border.is_some_and(|b| b != borders.of(row, accent));
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(size),
+                color: if hidden {
+                    egui::Color32::TRANSPARENT
+                } else {
+                    egui::Color32::from_rgb(r, g, b)
+                },
+                ..Default::default()
+            }
+        };
+        if !job.is_empty() {
+            job.append("\n", 0., format(None));
+        }
+        for (range, accent) in color::spans(&row.text, &row.accents) {
+            job.append(&row.text[range], 0., format(accent));
+        }
+    }
+    job
+}
+fn shown(rows: &[Segment], time: f64, lane: SubtitleLane) -> impl Iterator<Item = &Segment> {
+    rows.iter()
+        .filter(move |r| r.lane == lane && r.start <= time && time < r.end)
+}
+/// Shows both colours of a row and returns them when edited.
+fn color_cell(
+    ui: &mut egui::Ui,
+    colors: Option<TextColors>,
+    usual: u16,
+) -> Option<Option<TextColors>> {
+    let mut edited = colors.unwrap_or_default();
+    let mut result = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.x = 26.;
+        ui.spacing_mut().item_spacing.x = 4.;
+        if style_edit(ui, &mut edited, usual) {
+            result = Some(Some(edited));
+        }
+        if colors.is_none() {
+            ui.weak("기본")
+                .on_hover_text("색을 찾지 못해 흰 글자와 검은 테두리로 저장합니다.");
+        } else if ui
+            .small_button("기본")
+            .on_hover_text("흰 글자와 검은 테두리로 되돌립니다.")
+            .clicked()
+        {
+            result = Some(None);
+        }
+    });
+    result
+}
 struct Studio {
+    service: thread::JoinHandle<()>,
     settings: Settings,
     batch: batch_ui::BatchUi,
     video: Option<Video>,
@@ -232,6 +501,8 @@ struct Studio {
     other_region: Region,
     dual_regions: bool,
     selected_region: usize,
+    presets: Presets,
+    preset_name: String,
     time: f64,
     rows: Vec<Segment>,
     status: String,
@@ -258,22 +529,32 @@ struct Studio {
     show_setting_help: bool,
     diagnostic_details: String,
     selected_rows: BTreeSet<usize>,
-    undo_rows: Option<Vec<Segment>>,
-    pending_undo: Option<Vec<Segment>>,
+    history: History,
+    /// Table before a running merge; becomes an undo step once its result arrives.
+    pending_undo: Option<(&'static str, Vec<Segment>)>,
+    /// Rows of the last colour change, to tell a new change from a continued one.
+    recolored: Vec<usize>,
+    table: table::Table,
+    theme: &'static theme::Palette,
+    translate: translate_ui::TranslateUi,
 }
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        let theme = theme::Palette::load();
+        theme.apply(&cc.egui_ctx);
         let mut fonts = egui::FontDefinitions::default();
-        for path in [
-            "C:/Windows/Fonts/YuGothR.ttc",
-            "C:/Windows/Fonts/meiryo.ttc",
-            "C:/Windows/Fonts/malgun.ttf",
+        for (path, lower) in [
+            ("C:/Windows/Fonts/YuGothR.ttc", 0.),
+            ("C:/Windows/Fonts/meiryo.ttc", 0.),
+            ("C:/Windows/Fonts/malgun.ttf", 0.),
+            // Sits high next to the other fonts, so move it down a little.
+            ("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", 0.14),
+            ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 0.),
         ] {
             if let Ok(data) = std::fs::read(path) {
-                fonts
-                    .font_data
-                    .insert(path.into(), egui::FontData::from_owned(data).into());
+                let mut font = egui::FontData::from_owned(data);
+                font.tweak.y_offset_factor += lower;
+                fonts.font_data.insert(path.into(), font.into());
                 fonts
                     .families
                     .get_mut(&egui::FontFamily::Proportional)
@@ -282,55 +563,28 @@ impl Studio {
             }
         }
         cc.egui_ctx.set_fonts(fonts);
-        let settings = std::fs::read("settings.json")
-            .ok()
-            .and_then(|b| Settings::from_json_bytes(&b).ok())
-            .unwrap_or_default();
-        let (tx, jobs) = mpsc::channel();
-        let (events, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let c = cancel.clone();
-        thread::spawn(move || service(jobs, events, c));
-        let mut app = Self {
-            settings,
-            batch: batch_ui::BatchUi::default(),
-            video: None,
-            texture: None,
-            region: Region::default(),
-            other_region: Region::default(),
-            dual_regions: false,
-            selected_region: 0,
-            time: 0.,
-            rows: vec![],
-            device_info: "모델 준비 전 — 아래에서 모델 준비 / GPU 확인을 누르세요.".into(),
-            status:
-                "MP4 / MKV / MOV 영상을 열거나 끌어오세요. 처음이라면 상단 사용 안내를 확인하세요."
-                    .into(),
-            busy: false,
-            progress: 0.,
-            tx,
-            rx,
-            cancel,
-            drag: None,
-            export_format: 0,
-            player: Player::new(),
-            pending_results: None,
-            pending_batch_scan: false,
-            playing: false,
-            player_loaded: false,
-            scrubbing: false,
-            show_subtitles: true,
-            volume: 0.8,
-            playback_status: "준비됨".into(),
-            guide_open: false,
-            guide_topic: Topic::default(),
-            show_setting_help: true,
-            diagnostic_details: String::new(),
-            selected_rows: BTreeSet::new(),
-            undo_rows: None,
-            pending_undo: None,
-            diagnostic: std::env::args().any(|a| a == "--diagnostic").then_some(0),
+        let (settings, settings_error) = match Settings::load(SETTINGS.as_ref()) {
+            Ok(settings) => (settings, None),
+            Err(e) => (
+                Settings::default(),
+                Some(format!("설정 파일 {SETTINGS}을 읽지 못해 기본 설정으로 시작했습니다. 파일을 고쳐 다시 실행하거나 ‘설정 저장’으로 새로 만드세요. 원래 파일은 settings.bak으로 남겨 둡니다.\n{e:#}")),
+            ),
         };
+        let (presets, preset_error) = match Presets::load(regions::FILE.as_ref()) {
+            Ok(presets) => (presets, None),
+            Err(e) => (Presets::default(), Some(e)),
+        };
+        let mut app = Self::build(settings, presets, theme);
+        app.diagnostic = std::env::args().any(|a| a == "--diagnostic").then_some(0);
+        let errors: Vec<_> = [settings_error, preset_error]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !errors.is_empty() {
+            app.status = errors.join("\n");
+            // Opening a video replaces the status at once.
+            app.diagnostic_details = app.status.clone();
+        }
         let mut args = std::env::args_os().skip(1);
         let mut video = None;
         while let Some(arg) = args.next() {
@@ -370,7 +624,68 @@ impl Studio {
         }
         app
     }
+    /// The app without a window, saved files or arguments.
+    fn build(settings: Settings, presets: Presets, theme: &'static theme::Palette) -> Self {
+        let (tx, jobs) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        let service = thread::spawn(move || service(jobs, events, c));
+        let mut app = Self {
+            service,
+            settings,
+            batch: batch_ui::BatchUi::default(),
+            video: None,
+            texture: None,
+            region: Region::default(),
+            other_region: Region::default(),
+            dual_regions: false,
+            selected_region: 0,
+            presets,
+            preset_name: String::new(),
+            time: 0.,
+            rows: vec![],
+            device_info: "모델 준비 전 — 아래에서 모델 준비 / GPU 확인을 누르세요.".into(),
+            status:
+                "MP4 / MKV / MOV 영상을 열거나 끌어오세요. 처음이라면 상단 사용 안내를 확인하세요."
+                    .into(),
+            busy: false,
+            progress: 0.,
+            tx,
+            rx,
+            cancel,
+            drag: None,
+            export_format: 0,
+            player: Player::new(),
+            pending_results: None,
+            pending_batch_scan: false,
+            playing: false,
+            player_loaded: false,
+            scrubbing: false,
+            show_subtitles: true,
+            volume: 0.8,
+            playback_status: "준비됨".into(),
+            guide_open: false,
+            guide_topic: Topic::default(),
+            show_setting_help: true,
+            diagnostic_details: String::new(),
+            selected_rows: BTreeSet::new(),
+            history: History::default(),
+            pending_undo: None,
+            recolored: Vec::new(),
+            table: Default::default(),
+            theme,
+            translate: Default::default(),
+            diagnostic: None,
+        };
+        app.start_regions();
+        app
+    }
     fn set_dual(&mut self, enabled: bool) {
+        // Only ASS keeps the sides. Whoever picks another format afterwards means it.
+        if enabled && !self.dual_regions {
+            self.export_format = 3;
+        }
         self.dual_regions = enabled;
         self.selected_region = 0;
         let tracks = RegionTrack::split();
@@ -381,9 +696,107 @@ impl Studio {
         };
         self.other_region = tracks[1].region;
         self.drag = None;
-        if enabled {
-            self.export_format = 3;
+    }
+    /// The areas a video starts with: the stored ones in use, or the usual place.
+    fn start_regions(&mut self) {
+        let Some(preset) = self.presets.current().cloned() else {
+            self.set_dual(self.dual_regions);
+            return;
+        };
+        self.set_dual(preset.tracks.len() == 2);
+        self.region = preset.tracks[0].region;
+        if let Some(right) = preset.tracks.get(1) {
+            self.other_region = right.region;
         }
+        self.preset_name = preset.name;
+    }
+    fn save_presets(&mut self, done: String) {
+        self.status = match self.presets.save(regions::FILE.as_ref()) {
+            Ok(()) => done,
+            Err(e) => {
+                format!("영역을 파일로 저장하지 못했습니다. 이번 실행에서만 쓸 수 있습니다: {e}")
+            }
+        };
+    }
+    /// The list of stored areas. Picking one uses it for this and every following video.
+    fn preset_picker(&mut self, ui: &mut egui::Ui) {
+        let tracks = self.tracks();
+        let current = self.presets.current();
+        let shown = match current {
+            None => "없음".to_string(),
+            Some(p) if p.matches(&tracks) => p.name.clone(),
+            Some(p) => format!("{} (바뀜)", p.name),
+        };
+        let mut picked: Option<Option<String>> = None;
+        egui::ComboBox::from_id_salt("region-presets")
+            .selected_text(shown)
+            .width(190.)
+            .truncate()
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(current.is_none(), "없음 · 기본 위치").clicked() {
+                    picked = Some(None);
+                }
+                for p in self.presets.all() {
+                    let kind = if p.tracks.len() == 2 { " · 좌우" } else { "" };
+                    let used = current.is_some_and(|c| c.name == p.name);
+                    if ui.selectable_label(used, format!("{}{kind}", p.name)).clicked() {
+                        picked = Some(Some(p.name.clone()));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("고른 영역은 다른 영상을 열거나 프로그램을 다시 켜도 그대로 적용됩니다. ‘바뀜’이면 저장한 뒤에 영역을 움직인 것이며, 다시 고르면 저장한 위치로 돌아갑니다.");
+        if let Some(name) = picked {
+            self.presets.select(name.as_deref());
+            self.preset_name.clear();
+            self.start_regions();
+            self.save_presets(match name {
+                Some(name) => {
+                    format!("저장한 영역 ‘{name}’을 적용했습니다. 앞으로 여는 영상에도 적용됩니다.")
+                }
+                None => "자막 영역을 기본 위치로 되돌렸습니다.".into(),
+            });
+        }
+    }
+    fn presets_ui(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.busy, |ui| {
+            if !self.presets.all().is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label("저장한 영역");
+                    self.preset_picker(ui);
+                    let Some(name) = self.presets.current().map(|p| p.name.clone()) else {
+                        return;
+                    };
+                    if ui
+                        .button("지우기")
+                        .on_hover_text("목록에서만 지웁니다. 지금 화면의 영역은 그대로이므로 바로 다시 저장할 수 있습니다.")
+                        .clicked()
+                    {
+                        self.presets.remove(&name);
+                        self.save_presets(format!("저장한 영역 ‘{name}’을 목록에서 지웠습니다. 지금 화면의 영역은 그대로입니다."));
+                        self.preset_name = name;
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                let name = ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name)
+                        .char_limit(40)
+                        .hint_text(format!("이름 (비우면 ‘{}’)", self.presets.free_name()))
+                        .desired_width(200.),
+                );
+                let known = self.presets.get(&self.preset_name).is_some();
+                let entered = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let save = ui
+                    .button(if known { "덮어쓰기" } else { "영역 저장" })
+                    .on_hover_text("지금 지정한 자막 영역을 이 이름으로 저장합니다. 좌우 두 영역은 함께 저장됩니다.");
+                if save.clicked() || entered {
+                    let name = self.presets.store(&self.preset_name, self.tracks());
+                    self.save_presets(format!("자막 영역을 ‘{name}’으로 저장했습니다. 앞으로 여는 영상에도 적용됩니다."));
+                    self.preset_name = name;
+                }
+            });
+        });
     }
     fn tracks(&self) -> Vec<RegionTrack> {
         if !self.dual_regions {
@@ -413,7 +826,7 @@ impl Studio {
             let mut dual = self.dual_regions;
             if ui
                 .checkbox(&mut dual, "왼쪽·오른쪽 자막 따로 인식")
-                .on_hover_text("켜면 두 영역을 각각 지정합니다. 영역 모드를 전환하면 기본 위치로 초기화됩니다.")
+                .on_hover_text("켜면 두 영역을 각각 지정합니다. 영역 모드를 전환하면 기본 위치로 초기화됩니다. 자주 쓰는 위치는 아래에서 저장해 두세요.")
                 .changed()
             {
                 self.set_dual(dual);
@@ -470,10 +883,9 @@ impl Studio {
             self.guide_open = false;
             self.stop_playback();
         }
+        // What can be undone stays until there are other rows: the job may fail.
         if matches!(&job, Job::Open(..) | Job::Run(..) | Job::Import(..)) {
-            self.undo_rows = None;
             self.pending_undo = None;
-            self.selected_rows.clear();
         }
         self.cancel.store(false, Ordering::Relaxed);
         self.busy = true;
@@ -484,40 +896,174 @@ impl Studio {
             self.batch.active = false;
         }
     }
-    fn actions_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("인식 설정");
-        self.regions_ui(ui);
-        ui.label(&self.device_info);
-        ui.add_enabled_ui(!self.busy,|ui|{
-            ui.horizontal_wrapped(|ui|{
-                if let Some(v)=self.video.clone(){
-                    if ui.button("현재 영역 시험 인식").on_hover_text("현재 시각의 자막 영역 한 장만 읽습니다. 설정 변경 후 같은 장면으로 비교하세요.").clicked(){self.submit(Job::Test(v.clone(),self.time,self.region,self.settings.clone()));}
-                    if ui.button("영상 전체 자막 추출").clicked(){self.rows.clear();self.progress=0.;self.submit(Job::Run(v,self.tracks(),self.settings.clone()));}
+    fn header_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("일본어 자막 OCR");
+            ui.separator();
+            let page = (self.guide_open, self.batch.open);
+            if ui
+                .selectable_label(page == (false, false), "작업 화면")
+                .clicked()
+            {
+                self.guide_open = false;
+                self.batch.open = false;
+            }
+            if ui
+                .selectable_label(page == (false, true), "폴더 일괄 추출")
+                .clicked()
+            {
+                self.guide_open = false;
+                self.batch.open = true;
+            }
+            ui.selectable_value(&mut self.guide_open, true, "사용 안내 · F1");
+            ui.separator();
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("영상 열기"))
+                .clicked()
+            {
+                self.choose_open();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.theme_picker(ui);
+                let batch = self.batch.active || self.batch.open;
+                let progress = if batch {
+                    self.batch.progress()
+                } else {
+                    self.progress
+                };
+                if self.busy || progress > 0. {
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(170.)
+                            .text(format!(
+                                "{} {:.0}%",
+                                if batch {
+                                    "일괄 처리"
+                                } else {
+                                    "자막 인식"
+                                },
+                                progress * 100.
+                            )),
+                    );
                 }
-                if ui.button("설정 저장").clicked(){self.submit(Job::SaveSettings(self.settings.clone()));}
+                if self.batch.active {
+                    let stopping = self.batch.stop.load(Ordering::Relaxed);
+                    let label = if stopping {
+                        "중지 예약됨"
+                    } else {
+                        "현재 영상 완료 후 중지"
+                    };
+                    if ui
+                        .add_enabled(!stopping, egui::Button::new(label))
+                        .clicked()
+                    {
+                        self.batch.stop.store(true, Ordering::Relaxed);
+                    }
+                } else if self.busy && ui.button("작업 취소").clicked() {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
             });
         });
-        if self.video.is_some() {
-            ui.small("다시 추출하면 현재 결과 표가 바뀝니다. 편집본은 먼저 저장하세요.");
-        } else {
-            ui.small("영상을 열면 시험 인식과 전체 추출을 사용할 수 있습니다.");
+    }
+    fn theme_picker(&mut self, ui: &mut egui::Ui) {
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("theme")
+            .selected_text(self.theme.name)
+            .width(170.)
+            .height(560.)
+            .show_ui(ui, |ui| {
+                for (title, dark) in [("어두운 테마", true), ("밝은 테마", false)] {
+                    ui.small(title);
+                    for theme in theme::THEMES.iter().filter(|t| t.dark == dark) {
+                        ui.horizontal(|ui| {
+                            theme.swatch(ui);
+                            if ui
+                                .selectable_label(self.theme.id == theme.id, theme.name)
+                                .clicked()
+                            {
+                                picked = Some(theme);
+                            }
+                        });
+                    }
+                    ui.add_space(4.);
+                }
+            })
+            .response
+            .on_hover_text("테마 색상. 고르면 바로 적용되고 다음 실행에도 유지됩니다.");
+        if let Some(theme) = picked {
+            self.theme = theme;
+            theme.apply(ui.ctx());
+            if let Err(e) = theme.save() {
+                self.status = format!("테마를 저장하지 못해 이번 실행에만 적용합니다: {e}");
+            }
         }
-        egui::ScrollArea::vertical()
-            .id_salt("status-scroll")
-            .max_height(110.)
-            .show(ui, |ui| {
-                ui.label(&self.status);
+    }
+    fn actions_ui(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, "자막 추출", |ui| {
+            self.regions_ui(ui);
+            self.presets_ui(ui);
+            ui.add_space(2.);
+            ui.add_enabled_ui(!self.busy && self.video.is_some(), |ui| {
+                let run = self
+                    .theme
+                    .primary("영상 전체 자막 추출")
+                    .min_size(egui::vec2(0., 32.));
+                if ui
+                    .vertical_centered_justified(|ui| ui.add(run))
+                    .inner
+                    .on_hover_text(
+                        "다시 추출하면 현재 결과 표가 바뀝니다. 편집본은 먼저 저장하세요.",
+                    )
+                    .on_disabled_hover_text(
+                        "영상을 열면 시험 인식과 전체 추출을 사용할 수 있습니다.",
+                    )
+                    .clicked()
+                {
+                    if let Some(v) = self.video.clone() {
+                        self.rows.clear();
+                        self.progress = 0.;
+                        self.submit(Job::Run(v, self.tracks(), self.settings.clone()));
+                    }
+                }
+                if ui
+                    .vertical_centered_justified(|ui| ui.button("현재 영역 시험 인식"))
+                    .inner
+                    .on_hover_text("현재 시각의 자막 영역 한 장만 읽습니다. 설정 변경 후 같은 장면으로 비교하세요.")
+                    .clicked()
+                {
+                    if let Some(v) = self.video.clone() {
+                        self.submit(Job::Test(v, self.time, self.region, self.settings.clone()));
+                    }
+                }
             });
-        ui.separator();
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("status-scroll")
+                .max_height(110.)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(&self.status);
+                    ui.small(&self.device_info);
+                });
+        });
+        ui.add_space(4.);
     }
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.show_setting_help, "설정 설명 함께 보기")
-            .on_hover_text(
-                "짧은 설명을 표시합니다. 각 항목의 자세한 설명은 항상 펼칠 수 있습니다.",
-            );
-
-        ui.separator();
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.show_setting_help, "설정 설명 함께 보기")
+                .on_hover_text(
+                    "짧은 설명을 표시합니다. 각 항목의 자세한 설명은 항상 펼칠 수 있습니다.",
+                );
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("설정 저장"))
+                .on_hover_text("모델과 설정을 다음 실행에도 유지합니다.")
+                .clicked()
+            {
+                self.submit(Job::SaveSettings(self.settings.clone()));
+            }
+        });
         ui.add_enabled_ui(!self.busy,|ui| {
+            theme::card(ui,"모델",|ui| {
             egui::ComboBox::from_label("OCR 모델").selected_text(model_label(&self.settings.model)).show_ui(ui,|ui| {
                 for id in [PADDLE_MODEL,MODEL] {
                     if ui.selectable_value(&mut self.settings.model,id.into(),model_label(id)).changed(){
@@ -532,15 +1078,15 @@ impl Studio {
             });
             if self.show_setting_help {ui.small("자동은 CUDA가 가능하면 GPU, 아니면 CPU를 사용합니다. CPU는 느릴 수 있습니다. 위의 실제 장치 표시를 확인하세요.");}
             if ui.button("모델 준비 / GPU 확인").clicked(){self.submit(Job::Init(self.settings.clone()));}
-            ui.separator();
-            ui.strong("검사할 장면 수");
+            });
+            theme::card(ui,"검사할 장면 수",|ui| {
             egui::ComboBox::from_label("샘플링 FPS").selected_text(format!("{}FPS · 1초에 약 {}장",self.settings.fps,self.settings.fps)).show_ui(ui,|ui| {
                 for fps in [1,2,3,5] {ui.selectable_value(&mut self.settings.fps,fps,format!("{fps}FPS · 1초에 약 {fps}장"));}
             });
             guide::hint(ui,"fps",self.show_setting_help);
             if let Some(v)=&self.video {ui.small(format!("현재 영상 {:.1}초 → 약 {}장 검사 예정 (영상 시간 정보에 따라 달라짐)",v.duration,(v.duration*self.settings.fps as f64).ceil() as u64));}
-            if self.settings.model==PADDLE_MODEL {
-                ui.separator();ui.strong("Paddle 모델 세부 설정");
+            });
+            if self.settings.model==PADDLE_MODEL {theme::card(ui,"Paddle 모델 세부 설정",|ui| {
                 ui.label(format!("입력 면적 상한 · 약 {:.2}MP",self.settings.vl_max_pixels as f64/1_000_000.));
                 ui.add(egui::Slider::new(&mut self.settings.vl_max_pixels,65536..=1605632).text("픽셀 면적"));
                 ui.horizontal_wrapped(|ui| {for (value,label) in [(501760,"0.5MP 절약"),(1003520,"1.0MP 기본"),(1605632,"1.6MP 세밀")]{if ui.small_button(label).clicked(){self.settings.vl_max_pixels=value;}}});
@@ -553,17 +1099,28 @@ impl Studio {
                     self.settings.upscale=false;self.settings.gray=false;self.settings.contrast=0.;self.settings.sharpen=false;self.settings.fast=false;
                     self.status="권장 시작값을 적용했습니다. 같은 장면에서 시험 인식하고, 유지하려면 설정 저장을 누르세요.".into();
                 }
-            }
-            ui.separator();ui.strong("이미지 전처리");
+            });}
+            theme::card(ui,"이미지 전처리",|ui| {
             ui.small("기본은 원본 컬러입니다. 한 항목씩 바꾸며 같은 장면을 시험하세요.");
             ui.checkbox(&mut self.settings.upscale,"이미지 2배 확대");guide::hint(ui,"upscale",self.show_setting_help);
             ui.checkbox(&mut self.settings.gray,"흑백(회색조) 변환");guide::hint(ui,"gray",self.show_setting_help);
             ui.checkbox(&mut self.settings.sharpen,"선명하게 처리");guide::hint(ui,"sharpen",self.show_setting_help);
             ui.add(egui::Slider::new(&mut self.settings.contrast,-50.0..=100.0).text("대비 · 0은 원본"));guide::hint(ui,"contrast",self.show_setting_help);
             if ui.small_button("전처리를 원본으로 되돌리기").clicked(){self.settings.upscale=false;self.settings.gray=false;self.settings.sharpen=false;self.settings.contrast=0.;}
-            ui.separator();
+            });
+            theme::card(ui,"중복 정리·재사용",|ui| {
             ui.checkbox(&mut self.settings.merge_similar,"연속된 같은 자막 통합");guide::hint(ui,"merge",self.show_setting_help);
             ui.checkbox(&mut self.settings.fast,"완전히 같은 이미지 바로 재사용");guide::hint(ui,"reuse",self.show_setting_help);
+            });
+            theme::card(ui,"저장 공간",|ui| {
+            ui.checkbox(&mut self.settings.drop_frames,"추출이 끝나면 준비용 화면 그림 지우기");guide::hint(ui,"frames",self.show_setting_help);
+            });
+            theme::card(ui,"배경 오인식",|ui| {
+            ui.checkbox(&mut self.settings.doubts,"배경 오인식 찾기");guide::hint(ui,"doubts",self.show_setting_help);
+            });
+            theme::card(ui,"자막 색",|ui| {
+            ui.checkbox(&mut self.settings.colors,"글자색·테두리색 찾기");guide::hint(ui,"colors",self.show_setting_help);
+            });
             ui.collapsing("고급 설정 · 모델 버전 / 실행 경로",|ui| {
                 ui.label("모델 버전 (보통 main 유지)");ui.text_edit_singleline(&mut self.settings.revision);
                 ui.small("특정 모델 커밋으로 고정할 때만 바꾸세요. 숫자가 크다고 정확도가 오르는 값이 아닙니다.");
@@ -584,133 +1141,345 @@ impl Studio {
             self.guide_topic = Topic::Settings;
         }
     }
-    fn results_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(format!("추출 결과 {}개", self.rows.len()));
-            if ui
-                .add_enabled(
-                    !self.busy && self.video.is_some(),
-                    egui::Button::new("결과 JSON 불러오기"),
-                )
-                .on_hover_text("이 앱에서 저장한 JSON 결과를 불러와 현재 영상과 함께 검토합니다.")
-                .clicked()
-            {
-                self.undo_rows = None;
-                self.pending_undo = None;
-                self.selected_rows.clear();
-                let tx = self.tx.clone();
-                self.busy = true;
-                thread::spawn(move || {
-                    let job = rfd::FileDialog::new()
-                        .set_title("이 영상의 OCR 결과 JSON 선택")
-                        .add_filter("OCR 결과 JSON", &["json"])
-                        .pick_file()
-                        .map_or(Job::Noop, Job::Import);
-                    let _ = tx.send(job);
-                });
-            }
-            egui::ComboBox::from_id_salt("format")
-                .selected_text(
-                    [
-                        "SRT · 시간 포함 자막",
-                        "TXT · 글만",
-                        "JSON · 다시 검토할 결과",
-                        "ASS · 좌우 위치 포함",
-                    ][self.export_format],
-                )
-                .show_ui(ui, |ui| {
-                    for (i, label) in [
-                        "SRT · 시간 포함 자막",
-                        "TXT · 글만",
-                        "JSON · 다시 검토할 결과",
-                        "ASS · 좌우 위치 포함",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        ui.selectable_value(&mut self.export_format, i, *label);
-                    }
-                });
-            if ui
-                .add_enabled(
-                    !self.busy && !self.rows.is_empty(),
-                    egui::Button::new("파일로 저장"),
-                )
-                .clicked()
-            {
-                let tx = self.tx.clone();
-                let rows = self.rows.clone();
-                let ext = ["srt", "txt", "json", "ass"][self.export_format];
-                self.busy = true;
-                self.cancel.store(false, Ordering::Relaxed);
-                thread::spawn(move || {
-                    let job = if let Some(p) = rfd::FileDialog::new()
-                        .set_title("추출한 자막 저장")
-                        .add_filter(ext, &[ext])
-                        .set_file_name(format!("subtitles.{ext}"))
-                        .save_file()
-                    {
-                        Job::Export(p, rows)
-                    } else {
-                        Job::Noop
-                    };
-                    let _ = tx.send(job);
-                });
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.busy&&self.rows.len()>1,egui::Button::new("현재 결과 중복 정리")).on_hover_text("시간이 이어지고 문구와 자막 이미지가 일치하는 근거가 충분한 항목을 보수적으로 정리합니다.").clicked(){
-                self.pending_undo=Some(self.rows.clone());self.submit(Job::Merge(self.rows.clone()));self.status="캐시 이미지로 연속 중복을 정리하는 중…".into();
-            }
-
-            if ui.add_enabled(!self.busy&&self.selected_rows.len()>=2,egui::Button::new(format!("선택한 {}개 행 합치기",self.selected_rows.len()))).on_hover_text("같은 영역의 시간상 이어지는 행을 고르세요. 좌우 자막은 서로 합치지 않습니다. 가장 자주 나온 문구를 대표로 선택하고 다른 인식 후보도 보존합니다.").clicked(){
-                self.pending_undo=Some(self.rows.clone());self.submit(Job::MergeSelected(self.rows.clone(),self.selected_rows.iter().copied().collect()));
-            }
-            if ui.add_enabled(!self.busy&&self.undo_rows.is_some(),egui::Button::new("중복 정리 되돌리기")).clicked(){
-                self.rows=self.undo_rows.take().unwrap();self.selected_rows.clear();self.status="중복 정리 전 결과로 되돌렸습니다.".into();
-            }
-        });
-        if self.rows.iter().any(|r| r.lane != SubtitleLane::Single) {
-            ui.small("좌우 위치를 유지하려면 ASS로 저장하세요. JSON에는 영역과 인식 후보가 보존됩니다. SRT/TXT는 좌우 배치를 저장하지 않습니다.");
+    /// Applies a colour edited in one row, to the whole selection if that row belongs to it.
+    fn recolor(&mut self, index: usize, colors: Option<TextColors>) {
+        const WHAT: &str = "색 변경";
+        let before = self.rows[index].colors;
+        let rows = self.edited_with(index);
+        // Dragging in the picker reports many small changes; one undo step covers them all.
+        if rows.len() > 1
+            && (self.history.label().as_deref() != Some(WHAT) || self.recolored != rows)
+        {
+            self.history.replaced(WHAT, self.rows.clone());
         }
-        ui.small("문구·시간은 직접 수정할 수 있습니다. 검토 필요 체크는 저장을 막지 않습니다. 모델 이름 위에 마우스를 올리면 근거 정보를 볼 수 있습니다.");
-        egui::ScrollArea::both().id_salt("results-scroll").auto_shrink([false,false]).show(ui,|ui|{
-            ui.add_enabled_ui(!self.busy,|ui|{
-                let mut inspect=None;
-                egui::Grid::new("rows").num_columns(8).striped(true).spacing(egui::vec2(12.,8.)).show(ui,|ui|{
-                    for h in ["선택","영역","시작(초)","종료(초)","일본어 자막 · 직접 수정","검토 필요","모델 / 근거 정보","원본 확인"]{ui.strong(h);}ui.end_row();
-                    for (index,row) in self.rows.iter_mut().enumerate() {
-                        let mut selected=self.selected_rows.contains(&index);
-                        if ui.checkbox(&mut selected,"").changed(){if selected{self.selected_rows.insert(index);}else{self.selected_rows.remove(&index);}}
-                        ui.label(row.lane.label());
-                        ui.add(egui::DragValue::new(&mut row.start).speed(0.01).range(0.0..=864000.));
-                        ui.add(egui::DragValue::new(&mut row.end).speed(0.01).range(0.0..=864000.));
-                        ui.vertical(|ui| {
-                            let before=row.text.clone();
-                            if ui.add(egui::TextEdit::multiline(&mut row.text).desired_width(360.).min_size(egui::vec2(360.,36.)).desired_rows(2)).changed(){temporal::preserve_edit(row,&before);}
-                            let missing=ui.fonts(|fonts|row.text.chars().filter(|c|!c.is_control()&&!fonts.has_glyph(&egui::FontId::proportional(14.),*c)).take(4).map(|c|format!("U+{:04X}",c as u32)).collect::<Vec<_>>());
-                            if !missing.is_empty(){ui.colored_label(egui::Color32::YELLOW,format!("현재 폰트로 표시할 수 없는 문자: {}",missing.join(", "))).on_hover_text("네모 표시가 OCR 오류가 아니라 폰트 문제일 수 있습니다. 원본 문자열과 코드는 보존됩니다.");}
-                            if row.variants.len()>1 {
-                                ui.menu_button(format!("통합된 인식 후보 {}개",row.variants.len()),|ui|{
-                                    ui.set_max_width(480.);
-                                    ui.label("원본에서 나온 후보입니다. 선택하면 대표 문구가 바뀝니다.");
-                                    for candidate in &row.variants {
-                                        let source=if candidate.edited{"수정본".into()}else{format!("{}회 관찰",candidate.observations)};
-                                        if ui.selectable_label(row.text==candidate.text,format!("{source} · {}",candidate.text)).clicked(){row.text=candidate.text.clone();row.edited=true;ui.close_menu();}
-                                    }
-                                });
-                            }
-                        });
-                        ui.checkbox(&mut row.review,"");
-                        ui.colored_label(if row.start<=self.time&&self.time<row.end{egui::Color32::LIGHT_GREEN}else{egui::Color32::GRAY},row.model.rsplit('/').next().unwrap_or(&row.model))
-                            .on_hover_text(format!("모델: {}\n실제 커밋: {}\n최초 한 장 처리: {:.0}ms\n신뢰도: {}\n같은 자막 관찰: {}회\n잘린 이미지: {}",row.model,row.revision,row.elapsed_ms,row.confidence.map(|c|c.to_string()).unwrap_or_else(||"미제공".into()),row.observations,row.crop.display()));
-                        if ui.button("해당 장면").clicked(){inspect=Some(row.start);}
-                        ui.end_row();
-                    }
-                });
-                if let Some(t)=inspect{self.seek_to(t,false);}
+        color::repaint(&mut self.rows, &rows, before, colors);
+        self.recolored = rows;
+    }
+    fn edit_accent(&mut self, index: usize, edit: AccentEdit) {
+        match edit {
+            AccentEdit::Recolor(before, after) => {
+                const WHAT: &str = "강조색 변경";
+                let rows = self.edited_with(index);
+                if rows.len() > 1
+                    && (self.history.label().as_deref() != Some(WHAT) || self.recolored != rows)
+                {
+                    self.history.replaced(WHAT, self.rows.clone());
+                }
+                color::repaint_accents(&mut self.rows, &rows, before, after);
+                self.recolored = rows;
+            }
+            AccentEdit::Remove(which) => {
+                self.history.replaced("강조색 지우기", self.rows.clone());
+                self.rows[index].accents.remove(which);
+            }
+            AccentEdit::Add(range) => {
+                self.history.replaced("글자 강조", self.rows.clone());
+                color::emphasise(&mut self.rows[index], range);
+            }
+        }
+    }
+    /// The rows an edit in one of them applies to: the whole selection if it is part of it.
+    fn edited_with(&self, index: usize) -> Vec<usize> {
+        if self.selected_rows.contains(&index) {
+            self.selected_rows.iter().copied().collect()
+        } else {
+            vec![index]
+        }
+    }
+    fn table_changed(&mut self) {
+        self.table.changed();
+        self.recolored.clear();
+    }
+    fn delete_rows(&mut self, gone: BTreeSet<usize>) {
+        let count = self.history.remove(&mut self.rows, &gone);
+        self.table_changed();
+        // Keep the other check marks on the rows they were set for.
+        self.selected_rows = self
+            .selected_rows
+            .difference(&gone)
+            .map(|&i| i - gone.range(..i).count())
+            .collect();
+        self.status = format!("자막 {count}개를 지웠습니다. ‘되돌리기’로 복구할 수 있습니다.");
+    }
+    fn import_results(&mut self) {
+        let tx = self.tx.clone();
+        self.busy = true;
+        thread::spawn(move || {
+            let job = rfd::FileDialog::new()
+                .set_title("이 영상의 OCR 결과 JSON 선택")
+                .add_filter("OCR 결과 JSON", &["json"])
+                .pick_file()
+                .map_or(Job::Noop, Job::Import);
+            let _ = tx.send(job);
+        });
+    }
+    fn save_results(&mut self) {
+        let tx = self.tx.clone();
+        let rows = self.rows.clone();
+        let ext = ["srt", "txt", "json", "ass"][self.export_format];
+        self.busy = true;
+        self.cancel.store(false, Ordering::Relaxed);
+        thread::spawn(move || {
+            let job = if let Some(p) = rfd::FileDialog::new()
+                .set_title("추출한 자막 저장")
+                .add_filter(ext, &[ext])
+                .set_file_name(format!("subtitles.{ext}"))
+                .save_file()
+            {
+                Job::Export(p, rows)
+            } else {
+                Job::Noop
+            };
+            let _ = tx.send(job);
+        });
+    }
+    fn toggle_play(&mut self, duration: f64) {
+        if self.playing {
+            self.player.pause(true);
+            self.playing = false;
+        } else if self.time + 0.05 >= duration {
+            // Less than two pictures are left: nothing to see but the end.
+            self.seek_to(0., true);
+        } else if self.player_loaded {
+            self.player.pause(false);
+            self.playing = true;
+        } else {
+            self.seek_to(self.time, true);
+        }
+    }
+    fn results_toolbar(&mut self, ui: &mut egui::Ui) {
+        const FORMATS: [&str; 4] = [
+            "SRT · 시간 포함 자막",
+            "TXT · 글만",
+            "JSON · 다시 검토할 결과",
+            "ASS · 위치·색 포함",
+        ];
+        let idle = !self.busy;
+        let any = idle && !self.rows.is_empty();
+        ui.horizontal(|ui| {
+            ui.heading(format!("추출 결과 {}개", self.rows.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(any, self.theme.primary("파일로 저장"))
+                    .clicked()
+                {
+                    self.save_results();
+                }
+                egui::ComboBox::from_id_salt("format")
+                    .selected_text(FORMATS[self.export_format])
+                    .width(190.)
+                    .show_ui(ui, |ui| {
+                        for (i, label) in FORMATS.iter().enumerate() {
+                            ui.selectable_value(&mut self.export_format, i, *label);
+                        }
+                    })
+                    .response
+                    .on_hover_text("좌우 위치를 유지하려면 ASS로 저장하세요. JSON에는 영역과 인식 후보가 보존됩니다. SRT/TXT는 좌우 배치를 저장하지 않습니다.");
+                if ui
+                    .add_enabled(
+                        idle && self.video.is_some(),
+                        egui::Button::new("결과 JSON 불러오기"),
+                    )
+                    .on_hover_text(
+                        "이 앱에서 저장한 JSON 결과를 불러와 현재 영상과 함께 검토합니다.",
+                    )
+                    .clicked()
+                {
+                    self.import_results();
+                }
             });
         });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(any, egui::Button::new("번역문 한 번에 넣기"))
+                .on_hover_text("자막 글자만 복사해 번역한 뒤 붙여넣으면 짝이 맞는 자막에 한 번에 들어갑니다. 시간과 좌우 위치는 바뀌지 않습니다.")
+                .clicked()
+            {
+                self.translate.open = true;
+            }
+            if ui
+                .add_enabled(
+                    idle && self.rows.len() > 1,
+                    egui::Button::new("현재 결과 중복 정리"),
+                )
+                .on_hover_text("시간이 이어지고 문구와 자막 이미지가 일치하는 근거가 충분한 항목을 보수적으로 정리합니다.")
+                .clicked()
+            {
+                self.pending_undo = Some(("중복 정리", self.rows.clone()));
+                self.submit(Job::Merge(self.rows.clone()));
+                self.status = "캐시 이미지로 연속 중복을 정리하는 중…".into();
+            }
+            if ui
+                .add_enabled(any, egui::Button::new("자막 색 찾기"))
+                .on_hover_text("저장된 자막 이미지에서 글자색과 테두리색을 읽습니다. 새로 추출할 때는 자동으로 찾으므로, 예전에 추출했거나 불러온 결과에 쓰세요. 흑백 변환을 켜고 추출한 결과에서는 찾을 수 없습니다.")
+                .clicked()
+            {
+                self.pending_undo = Some(("색 찾기", self.rows.clone()));
+                self.submit(Job::Colors(self.rows.clone()));
+                self.status = "자막 이미지에서 글자색과 테두리색을 찾는 중…".into();
+            }
+            if ui
+                .add_enabled(any, egui::Button::new("배경 의심 찾기"))
+                .on_hover_text("저장된 자막 이미지에 정말 자막이 있는지 확인해, 배경 무늬를 글자로 잘못 읽은 것으로 보이는 행에 표시합니다. 지우지는 않습니다. 추출할 때마다 하려면 오른쪽 설정에서 ‘배경 오인식 찾기’를 켜세요.")
+                .clicked()
+            {
+                self.pending_undo = Some(("배경 의심 찾기", self.rows.clone()));
+                self.submit(Job::Doubts(self.rows.clone()));
+                self.status = "자막 이미지에 정말 자막이 있는지 확인하는 중…".into();
+            }
+            ui.separator();
+            let selected = self.selected_rows.len();
+            ui.label(format!("선택 {selected}개"));
+            let doubted = self.rows.iter().filter(|r| r.doubt.is_some()).count();
+            if doubted > 0
+                && ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(format!("의심 행 모두 선택 ({doubted})")),
+                    )
+                    .on_hover_text("‘배경 의심’ 표시가 있는 행을 모두 고릅니다. 진짜 자막이 섞여 있을 수 있으니 확인한 뒤 ‘선택한 행 삭제’를 누르세요.")
+                    .clicked()
+            {
+                doubt::select(&self.rows, &mut self.selected_rows);
+            }
+            if ui
+                .add_enabled(idle && selected > 0, egui::Button::new("같은 문구도 선택"))
+                .on_hover_text("선택한 행과 글자가 똑같은 행을 모두 고릅니다. 빈 장면에서 반복해 생긴 가짜 자막을 한꺼번에 지울 때 쓰세요.")
+                .clicked()
+            {
+                history::select_same_text(&self.rows, &mut self.selected_rows);
+            }
+            if ui
+                .add_enabled(idle && selected > 0, egui::Button::new("같은 색도 선택"))
+                .on_hover_text("선택한 행과 글자색·테두리색이 같은 행을 모두 고릅니다. 화자별로 고른 뒤 한 행의 색을 바꾸면 선택한 행이 모두 바뀝니다.")
+                .clicked()
+            {
+                history::select_same_colors(&self.rows, &mut self.selected_rows);
+            }
+            if ui
+                .add_enabled(idle && selected > 0, egui::Button::new("선택한 행 삭제"))
+                .on_hover_text("실제로는 없는데 생긴 자막을 지웁니다. 되돌릴 수 있습니다.")
+                .clicked()
+            {
+                self.delete_rows(self.selected_rows.clone());
+            }
+            if ui
+                .add_enabled(idle && selected >= 2, egui::Button::new("선택한 행 합치기"))
+                .on_hover_text("같은 영역의 시간상 이어지는 행을 고르세요. 좌우 자막은 서로 합치지 않습니다. 가장 자주 나온 문구를 대표로 선택하고 다른 인식 후보도 보존합니다.")
+                .clicked()
+            {
+                self.pending_undo = Some(("행 합치기", self.rows.clone()));
+                self.submit(Job::MergeSelected(
+                    self.rows.clone(),
+                    self.selected_rows.iter().copied().collect(),
+                ));
+            }
+            ui.separator();
+            let undo = self
+                .history
+                .label()
+                .map_or("되돌리기".into(), |what| format!("{what} 되돌리기"));
+            if ui
+                .add_enabled(
+                    idle && self.history.label().is_some(),
+                    egui::Button::new(undo),
+                )
+                .on_hover_text("최근에 한 정리·합치기·번역·색·삭제부터 차례로 되돌립니다.")
+                .clicked()
+            {
+                if let Some(what) = self.history.undo(&mut self.rows) {
+                    self.selected_rows.clear();
+                    self.table_changed();
+                    self.status = format!("되돌렸습니다: {what}");
+                }
+            }
+        });
+    }
+    fn results_ui(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.);
+        self.results_toolbar(ui);
+        if self.rows.is_empty() {
+            self.table.reset();
+            ui.centered_and_justified(|ui| {
+                ui.label("아직 추출한 자막이 없습니다. 영상을 열고 자막 영역을 지정한 뒤 ‘영상 전체 자막 추출’을 누르세요.");
+            });
+            return;
+        }
+        if self.export_format != 3 && self.rows.iter().any(|r| r.colors.is_some()) {
+            ui.small("글자색·테두리색·강조색은 ASS로 저장할 때만 들어갑니다. JSON에는 다시 불러올 수 있게 보존됩니다.");
+        }
+        ui.small("문구·시간은 직접 수정할 수 있습니다. 검토 필요 체크는 저장을 막지 않습니다. 모델 이름 위에 마우스를 올리면 근거 정보를 볼 수 있습니다.");
+        ui.separator();
+        let moved = self.table.prepare(ui, &self.rows);
+        let mut area = egui::ScrollArea::both()
+            .id_salt("results-scroll")
+            .auto_shrink([false, false]);
+        if let Some(offset) = moved {
+            area = area.vertical_scroll_offset(offset);
+        }
+        let mut shown=area.show_viewport(ui,|ui,view|{
+            ui.add_enabled_ui(!self.busy,|ui|{
+                let mut inspect=None;
+                let mut delete=None;
+                let mut recolor=None;
+                let mut accent=None;
+                let usual=color::usual_width(&self.rows).unwrap_or_default().max(10);
+                let (good,muted)=(self.theme.good(),self.theme.muted());
+                let text_width=self.table.text_width();
+                let names=["선택","영역","시작(초)","종료(초)","일본어 자막 · 직접 수정","글자·테두리 색","검토 필요","모델","원본 확인",""];
+                let further=self.table.show(ui,view,names,|cells,index| {
+                    let row=&mut self.rows[index];
+                    let mut selected=self.selected_rows.contains(&index);
+                    if cells.cell(|ui|ui.checkbox(&mut selected,"")).changed(){if selected{self.selected_rows.insert(index);}else{self.selected_rows.remove(&index);}}
+                    cells.cell(|ui|ui.label(row.lane.label()));
+                    cells.cell(|ui|time_cell(ui,&mut row.start));
+                    cells.cell(|ui|time_cell(ui,&mut row.end));
+                    cells.cell(|ui| {
+                        let before=row.text.clone();
+                        let edited=ui.add(egui::TextEdit::multiline(&mut row.text).id_salt("text").desired_width(text_width).min_size(egui::vec2(text_width,table::TEXT_HEIGHT)).desired_rows(2));
+                        if edited.changed(){temporal::preserve_edit(row,&before);}
+                        if let Some(doubt)=row.doubt {
+                            ui.horizontal(|ui|{
+                                ui.label(egui::RichText::new("배경 의심").small().strong().color(ui.visuals().warn_fg_color)).on_hover_text(doubt.reason());
+                                ui.small(doubt.label()).on_hover_text(doubt.reason());
+                                if ui.small_button("자막 맞음").on_hover_text("확인했으면 눌러서 의심 표시를 지웁니다. 자막은 그대로 남습니다.").clicked(){row.doubt=None;}
+                            });
+                        }
+                        let picked=selected_words(ui,edited.id,&row.text);
+                        if let Some(edit)=accent_cell(ui,row,picked,usual){accent=Some((index,edit));}
+                        let missing=ui.fonts(|fonts|row.text.chars().filter(|c|!c.is_control()&&!fonts.has_glyph(&egui::FontId::proportional(14.),*c)).take(4).map(|c|format!("U+{:04X}",c as u32)).collect::<Vec<_>>());
+                        if !missing.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,format!("현재 폰트로 표시할 수 없는 문자: {}",missing.join(", "))).on_hover_text("네모 표시가 OCR 오류가 아니라 폰트 문제일 수 있습니다. 원본 문자열과 코드는 보존됩니다.");}
+                        if row.variants.iter().any(|v|v.text!=row.text) {
+                            ui.menu_button(format!("통합된 인식 후보 {}개",row.variants.len()),|ui|{
+                                ui.set_max_width(480.);
+                                ui.label("원본에서 나온 후보입니다. 선택하면 대표 문구가 바뀝니다.");
+                                for candidate in row.variants.clone() {
+                                    let source=if candidate.edited{"수정본".into()}else{format!("{}회 관찰",candidate.observations)};
+                                    if ui.selectable_label(row.text==candidate.text,format!("{source} · {}",candidate.text)).clicked(){let current=std::mem::replace(&mut row.text,candidate.text);temporal::keep_candidate(row,&current);row.edited=true;ui.close_menu();}
+                                }
+                            });
+                        }
+                    });
+                    if let Some(colors)=cells.cell(|ui|color_cell(ui,row.colors,usual)){recolor=Some((index,colors));}
+                    cells.cell(|ui|ui.checkbox(&mut row.review,""));
+                    cells.cell(|ui|ui.colored_label(if row.start<=self.time&&self.time<row.end{good}else{muted},short_model(&row.model))
+                        .on_hover_text(format!("모델: {}\n실제 커밋: {}\n최초 한 장 처리: {:.0}ms\n신뢰도: {}\n같은 자막 관찰: {}회\n잘린 이미지: {}",row.model,row.revision,row.elapsed_ms,row.confidence.map(|c|c.to_string()).unwrap_or_else(||"미제공".into()),row.observations,row.crop.display())));
+                    if cells.cell(|ui|ui.button("해당 장면")).clicked(){inspect=Some(row.start);}
+                    let last=cells.cell(|ui|ui.button("삭제").on_hover_text("실제로는 없는 자막일 때 이 행을 지웁니다. 되돌릴 수 있습니다."));
+                    if last.clicked(){delete=Some(index);}
+                });
+                if let Some(t)=inspect{self.seek_to(t,false);}
+                if let Some((index,colors))=recolor{self.recolor(index,colors);}
+                if let Some((index,edit))=accent{self.edit_accent(index,edit);}
+                if let Some(index)=delete{self.delete_rows(BTreeSet::from([index]));}
+                further
+            }).inner
+        });
+        if shown.inner != 0. {
+            shown.state.offset.y += shown.inner;
+            shown.state.store(ui.ctx(), shown.id);
+            ui.ctx().request_repaint();
+        }
     }
     fn choose_open(&mut self) {
         self.stop_playback();
@@ -732,6 +1501,11 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+impl Studio {
+    fn draw(&mut self, ctx: &egui::Context) {
         if self.batch.active && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.batch.request_close();
@@ -774,44 +1548,51 @@ impl eframe::App for Studio {
                 Event::BatchPlan(plan) => self.batch.ready(plan),
                 Event::BatchUpdate(event) => self.batch_event(event),
                 Event::Video(v) => {
-                    self.undo_rows = None;
+                    // The old one could still be started while the new one was being opened.
+                    self.stop_playback();
+                    self.table_changed();
+                    self.history.clear();
                     self.pending_undo = None;
                     self.selected_rows.clear();
+                    self.translate.input.clear();
+                    // Another video has nothing in common with what was copied.
+                    if self.video.as_ref().is_some_and(|old| old.path != v.path) {
+                        self.translate.copied = None;
+                    }
                     self.video = Some(v);
                     self.time = 0.;
                     self.rows.clear();
                     self.progress = 0.;
-                    self.set_dual(self.dual_regions);
+                    self.start_regions();
                 }
                 Event::Image(img) => self.set_image(ctx, img.to_rgba8()),
                 Event::Info(s) => self.status = s,
                 Event::Device(s) => self.device_info = s,
                 Event::Details(s) => self.diagnostic_details = s,
                 Event::Error(s) => {
-                    self.pending_undo = None;
                     self.diagnostic_details = s;
                     self.status =
                         "작업을 완료하지 못했습니다. 아래 오류·진단 원문에서 원인을 확인하세요."
                             .into();
-                    self.device_info =
-                        "OCR 작업이 종료됐습니다. 모델을 다시 준비해 재시도할 수 있습니다.".into();
                 }
                 Event::Progress(p) => self.progress = p,
                 Event::Rows(rows) => {
-                    if let Some(before) = self.pending_undo.take() {
-                        self.undo_rows = Some(before);
+                    if let Some((what, before)) = self.pending_undo.take() {
+                        self.history.replaced(what, before);
+                    } else {
+                        self.history.clear();
                     }
-                    if rows.iter().any(|r| r.lane != SubtitleLane::Single) {
-                        if !self.dual_regions {
-                            self.set_dual(true);
-                        }
-                        self.export_format = 3;
+                    let sides = rows.iter().any(|r| r.lane != SubtitleLane::Single);
+                    if sides && !self.dual_regions {
+                        self.set_dual(true);
                     }
                     self.rows = rows;
                     self.selected_rows.clear();
+                    self.table_changed();
                 }
                 Event::Done => {
                     self.busy = false;
+                    self.pending_undo = None;
                     if self.batch.active {
                         self.batch.active = false;
                         if let Some(start) = self.batch.started.take() {
@@ -890,62 +1671,17 @@ impl eframe::App for Studio {
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
             self.guide_open = !self.guide_open;
         }
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("일본어 영상 자막 OCR Studio");
-                if ui
-                    .selectable_label(!self.guide_open && !self.batch.open, "작업 화면")
-                    .clicked()
-                {
-                    self.guide_open = false;
-                    self.batch.open = false;
-                }
-                if ui
-                    .selectable_label(!self.guide_open && self.batch.open, "폴더 일괄 추출")
-                    .clicked()
-                {
-                    self.guide_open = false;
-                    self.batch.open = true;
-                }
-                ui.selectable_value(&mut self.guide_open, true, "사용 안내 · F1");
-                ui.label(model_label(&self.settings.model));
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("영상 열기"))
-                    .clicked()
-                {
-                    self.choose_open();
-                }
-                if self.batch.active {
-                    if ui
-                        .add_enabled(
-                            !self.batch.stop.load(Ordering::Relaxed),
-                            egui::Button::new("현재 영상 완료 후 중지"),
-                        )
-                        .clicked()
-                    {
-                        self.batch.stop.store(true, Ordering::Relaxed);
-                    }
-                    if self.batch.stop.load(Ordering::Relaxed) {
-                        ui.label("중지 예약됨");
-                    }
-                } else if self.busy && ui.button("작업 취소").clicked() {
-                    self.cancel.store(true, Ordering::Relaxed);
-                }
-                ui.add(
-                    egui::ProgressBar::new(if self.batch.active || self.batch.open {
-                        self.batch.progress()
-                    } else {
-                        self.progress
-                    })
-                    .desired_width(180.)
-                    .text(if self.batch.active || self.batch.open {
-                        format!("일괄 처리 {:.0}%", self.batch.progress() * 100.)
-                    } else {
-                        format!("자막 인식 {:.0}%", self.progress * 100.)
-                    }),
-                );
-            });
-        });
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ctx, |ui| self.header_ui(ui));
+        if self.scrubbing && (self.guide_open || self.batch.open) {
+            // Without the slider in view, nothing tells when it is let go.
+            self.scrubbing = false;
+            self.seek_to(self.time, self.playing);
+        }
         if self.guide_open {
             guide::page(ctx, &mut self.guide_topic, &self.settings);
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -955,19 +1691,32 @@ impl eframe::App for Studio {
             self.batch_page(ctx);
             return;
         }
+        if let Some(v) = self.video.as_ref().filter(|_| !self.scrubbing) {
+            let duration = v.duration;
+            if shortcut(ctx, egui::Key::Space) {
+                self.toggle_play(duration);
+            }
+            for (key, step) in [(egui::Key::ArrowLeft, -5.), (egui::Key::ArrowRight, 5.)] {
+                if shortcut(ctx, key) {
+                    self.seek_to(self.time + step, self.playing);
+                }
+            }
+        }
         egui::SidePanel::right("settings")
-            .default_width(365.)
+            .default_width(380.)
             .resizable(true)
             .show(ctx, |ui| {
+                ui.add_space(4.);
                 self.actions_ui(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("settings-scroll")
                     .show(ui, |ui| self.settings_ui(ui));
             });
         egui::TopBottomPanel::bottom("results")
-            .default_height(260.)
+            .default_height(300.)
             .resizable(true)
             .show(ctx, |ui| self.results_ui(ui));
+        self.translate_window(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(v) = self.video.clone() {
                 ui.label(format!(
@@ -980,32 +1729,18 @@ impl eframe::App for Studio {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(if self.playing { "일시정지" } else { "재생" })
+                        .on_hover_text("스페이스바로도 재생하고 멈출 수 있습니다. 글자를 입력하는 중에는 띄어쓰기로 들어갑니다.")
                         .clicked()
                     {
-                        if self.playing {
-                            self.player.pause(true);
-                            self.playing = false;
-                        } else {
-                            let t = if self.time >= v.duration {
-                                0.
-                            } else {
-                                self.time
-                            };
-                            if self.player_loaded {
-                                self.player.pause(false);
-                                self.playing = true;
-                            } else {
-                                self.seek_to(t, true);
-                            }
-                        }
+                        self.toggle_play(v.duration);
                     }
                     if ui.button("정지").clicked() {
                         self.seek_to(0., false);
                     }
-                    if ui.button("-5초").clicked() {
+                    if ui.button("-5초").on_hover_text("왼쪽 방향키").clicked() {
                         self.seek_to(self.time - 5., self.playing);
                     }
-                    if ui.button("+5초").clicked() {
+                    if ui.button("+5초").on_hover_text("오른쪽 방향키").clicked() {
                         self.seek_to(self.time + 5., self.playing);
                     }
                     ui.label(format!(
@@ -1058,27 +1793,47 @@ impl eframe::App for Studio {
                         egui::Color32::WHITE,
                     );
                     if self.show_subtitles {
+                        let borders=ass::Borders::new(&self.rows);
                         for lane in [SubtitleLane::Single,SubtitleLane::Left,SubtitleLane::Right] {
-                            let text=subtitle_text_lane(&self.rows,self.time,lane);
-                            if text.is_empty(){continue;}
                             let bounds=match lane {
                                 SubtitleLane::Single=>rect,
                                 SubtitleLane::Left=>egui::Rect::from_min_max(rect.min,egui::pos2(rect.center().x,rect.bottom())),
                                 SubtitleLane::Right=>egui::Rect::from_min_max(egui::pos2(rect.center().x,rect.top()),rect.max),
                             };
-                            let font=egui::FontId::proportional((rect.width()/45.).clamp(12.,26.));
+                            // Drawn like the ASS file: centred lines and an outline of the same proportion.
+                            let size=(rect.width()/45.).clamp(12.,26.);
+                            let layout=|border|{
+                                let mut job=overlay_text(&self.rows,self.time,lane,size,&borders,border);
+                                job.wrap.max_width=(bounds.width()-24.).max(1.);
+                                job.halign=egui::Align::Center;
+                                ui.fonts(|fonts|fonts.layout_job(job))
+                            };
+                            let letters=layout(None);
+                            if letters.is_empty(){continue;}
                             let painter=ui.painter().with_clip_rect(bounds);
-                            let galley=painter.layout(text,font,egui::Color32::WHITE,(bounds.width()-24.).max(1.));
-                            let pos=egui::pos2(bounds.center().x-galley.size().x/2.,(rect.bottom()-galley.size().y-12.).max(rect.top()));
-                            painter.rect_filled(egui::Rect::from_min_size(pos,galley.size()).expand(4.),4.,egui::Color32::from_black_alpha(210));
-                            painter.galley(pos,galley,egui::Color32::WHITE);
+                            let pos=egui::pos2(bounds.center().x,(rect.bottom()-letters.size().y-12.).max(rect.top()));
+                            let mut widths:Vec<f32>=shown(&self.rows,self.time,lane)
+                                .flat_map(|row|std::iter::once(None).chain((0..row.accents.len()).map(Some)).map(|a|borders.of(row,a)))
+                                .collect();
+                            widths.sort_by(|a,b|b.total_cmp(a));
+                            widths.dedup();
+                            for width in widths {
+                                let outline=layout(Some(width));
+                                // The inner ring closes the gap that thin strokes would leave.
+                                for step in 0..32 {
+                                    let reach=size*width/ass::FONT*if step%2==0{1.}else{0.5};
+                                    let around=egui::Vec2::angled(step as f32*std::f32::consts::TAU/32.)*reach;
+                                    painter.galley(pos+around,outline.clone(),egui::Color32::BLACK);
+                                }
+                            }
+                            painter.galley(pos,letters,egui::Color32::WHITE);
                         }
                     }
                     if self.dual_regions {
                         let other=egui::Rect::from_min_size(egui::pos2(rect.left()+self.other_region.x*rect.width(),rect.top()+self.other_region.y*rect.height()),egui::vec2(self.other_region.w*rect.width(),self.other_region.h*rect.height()));
                         let color=if self.selected_region==0 {egui::Color32::LIGHT_BLUE}else{egui::Color32::LIGHT_GREEN};
                         ui.painter().rect_stroke(other,0.,egui::Stroke::new(1_f32,color.gamma_multiply(0.65)),egui::StrokeKind::Inside);
-                        ui.painter().text(other.min,egui::Align2::LEFT_TOP,if self.selected_region==0 {"오른쪽"}else{"왼쪽"},egui::FontId::proportional(13.),color);
+                        ui.painter().text(other.min+egui::vec2(5.,3.),egui::Align2::LEFT_TOP,if self.selected_region==0 {"오른쪽"}else{"왼쪽"},egui::FontId::proportional(13.),color);
                     }
                     let active_color=if self.dual_regions && self.selected_region==1 {egui::Color32::LIGHT_BLUE}else{egui::Color32::LIGHT_GREEN};
                     let r = egui::Rect::from_min_size(
@@ -1096,7 +1851,7 @@ impl eframe::App for Studio {
                     );
                     ui.painter()
                         .circle_filled(r.max, 5., active_color);
-                    if self.dual_regions {ui.painter().text(r.min,egui::Align2::LEFT_TOP,if self.selected_region==0 {"왼쪽 · 선택됨"}else{"오른쪽 · 선택됨"},egui::FontId::proportional(13.),active_color);}
+                    if self.dual_regions {ui.painter().text(r.min+egui::vec2(5.,3.),egui::Align2::LEFT_TOP,if self.selected_region==0 {"왼쪽 · 선택됨"}else{"오른쪽 · 선택됨"},egui::FontId::proportional(13.),active_color);}
                     if !self.busy && !self.playing {
                         if response.drag_started() {
                             if let Some(p) = response.interact_pointer_pos() {
@@ -1115,27 +1870,19 @@ impl eframe::App for Studio {
                                 (self.drag, response.interact_pointer_pos())
                             {
                                 let p = p.clamp(rect.min, rect.max);
-                                let dx = (p.x - origin.x) / rect.width();
-                                let dy = (p.y - origin.y) / rect.height();
+                                let share = |p: egui::Pos2| {
+                                    let p = (p - rect.min) / rect.size();
+                                    (p.x, p.y)
+                                };
+                                let (from, to) = (share(origin), share(p));
+                                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                                // A click, or a line, is not meant as a new area.
+                                let drawn = (p - origin).abs().min_elem() >= 6.;
                                 self.region = match mode {
-                                    1 => Region {
-                                        x: (old.x + dx).clamp(0., 1. - old.w),
-                                        y: (old.y + dy).clamp(0., 1. - old.h),
-                                        ..old
-                                    },
-                                    2 => Region {
-                                        w: (old.w + dx).clamp(0.005, 1. - old.x),
-                                        h: (old.h + dy).clamp(0.005, 1. - old.y),
-                                        ..old
-                                    },
-                                    _ => Region {
-                                        x: ((p.x.min(origin.x) - rect.left()) / rect.width())
-                                            .clamp(0., 0.995),
-                                        y: ((p.y.min(origin.y) - rect.top()) / rect.height())
-                                            .clamp(0., 0.995),
-                                        w: dx.abs().max(0.005),
-                                        h: dy.abs().max(0.005),
-                                    },
+                                    1 => old.moved(dx, dy),
+                                    2 => old.resized(dx, dy),
+                                    _ if drawn => Region::between(from, to),
+                                    _ => old,
                                 };
                             }
                         }
@@ -1169,7 +1916,15 @@ impl eframe::App for Studio {
 }
 impl Drop for Studio {
     fn drop(&mut self) {
+        // Threads end with the program, but FFmpeg and the model would go on without it. So the
+        // thread that started them gets a moment to stop them.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
         self.cancel.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(Job::Quit);
+        let start = std::time::Instant::now();
+        while !self.service.is_finished() && start.elapsed() < PATIENCE {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 fn main() -> eframe::Result {
@@ -1186,7 +1941,9 @@ fn main() -> eframe::Result {
         }
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400., 900.]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1440., 920.])
+            .with_min_inner_size([1080., 680.]),
         ..Default::default()
     };
     eframe::run_native(
@@ -1194,4 +1951,190 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(Studio::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shortcuts_work_unless_something_is_being_typed() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut frame = |events: Vec<Input>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(400., 300.))),
+                events,
+                ..Default::default()
+            };
+            let mut hit = false;
+            let _ = ctx.run(input, |ctx| {
+                hit = shortcut(ctx, egui::Key::Space);
+                assert!(!shortcut(ctx, egui::Key::ArrowLeft), "another key");
+                egui::CentralPanel::default().show(ctx, |ui| ui.text_edit_multiline(&mut text));
+            });
+            (hit, text.clone())
+        };
+        let key = |pressed, modifiers| Input::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let none = egui::Modifiers::NONE;
+        let press = || vec![key(true, none), Input::Text(" ".into())];
+        let click = |at| {
+            [true, false].map(|pressed| {
+                vec![
+                    Input::PointerMoved(at),
+                    Input::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: none,
+                    },
+                ]
+            })
+        };
+        frame(vec![]);
+        assert!(frame(press()).0);
+        assert!(!frame(press()).0, "holding the key down counts once");
+        frame(vec![key(false, none)]);
+        assert!(!frame(vec![key(true, egui::Modifiers::CTRL)]).0);
+        frame(vec![key(false, none)]);
+        for events in click(pos2(30., 20.)) {
+            frame(events);
+        }
+        assert_eq!(frame(press()), (false, " ".into()), "a space in the text");
+        frame(vec![key(false, none)]);
+        for events in click(pos2(200., 280.)) {
+            frame(events);
+        }
+        assert_eq!(frame(press()), (true, " ".into()));
+    }
+    use egui::{pos2, vec2, Event as Input, PointerButton, Pos2};
+    /// Runs one job and returns the process id of the model it reported, its device notes
+    /// and whether it failed.
+    fn run(tx: &Sender<Job>, rx: &Receiver<Event>, job: Job) -> (Option<u64>, Vec<String>, bool) {
+        tx.send(job).unwrap();
+        let (mut pid, mut device, mut failed) = (None, vec![], false);
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Event::Details(s) => {
+                    let info: serde_json::Value = serde_json::from_str(&s).unwrap();
+                    pid = info["pid"].as_u64();
+                }
+                Event::Device(s) => device.push(s),
+                Event::Error(_) => failed = true,
+                Event::Done => return (pid, device, failed),
+                _ => {}
+            }
+        }
+    }
+    #[test]
+    fn an_unrelated_error_keeps_the_loaded_model() {
+        let (tx, jobs) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || service(jobs, events, Default::default()));
+        let good = Settings {
+            worker: "tests/fake_worker.py".into(),
+            ..Default::default()
+        };
+        let (loaded, _, failed) = run(&tx, &rx, Job::Init(good.clone()));
+        assert!(loaded.is_some() && !failed);
+        for job in [
+            Job::Import("missing.json".into()),
+            Job::Open("missing.mp4".into(), good.clone()),
+            Job::Export("missing-folder/out.srt".into(), vec![]),
+        ] {
+            let (_, device, failed) = run(&tx, &rx, job);
+            assert!(failed);
+            assert!(device.is_empty(), "the model is still there");
+        }
+        assert_eq!(run(&tx, &rx, Job::Init(good.clone())).0, loaded);
+        // A model that cannot start is reported as gone.
+        let bad = Settings {
+            worker: "missing_worker.py".into(),
+            ..good.clone()
+        };
+        let (_, device, failed) = run(&tx, &rx, Job::Init(bad));
+        assert!(failed && device.len() == 1);
+        let (again, ..) = run(&tx, &rx, Job::Init(good.clone()));
+        assert_ne!(again, loaded);
+        // One that ended while nothing was to do is replaced without a failure in between.
+        let pid = again.unwrap().to_string();
+        let mut kill = if cfg!(windows) {
+            let mut kill = command("taskkill");
+            kill.args(["/F", "/T", "/PID"]);
+            kill
+        } else {
+            command("kill")
+        };
+        assert!(kill.arg(&pid).status().unwrap().success());
+        thread::sleep(std::time::Duration::from_millis(300));
+        let (next, device, failed) = run(&tx, &rx, Job::Init(good));
+        assert!(!failed && next.is_some() && next != again);
+        assert_eq!(device.len(), 1, "{device:?}");
+        drop(tx);
+        thread.join().unwrap();
+    }
+    /// Runs one frame with a text box and its accent list, like a cell of the table.
+    fn frame(
+        ctx: &egui::Context,
+        row: &mut Segment,
+        events: Vec<Input>,
+    ) -> (egui::Rect, Option<AccentEdit>) {
+        let mut out = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(600., 300.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let text = ui.add(egui::TextEdit::multiline(&mut row.text).desired_width(350.));
+                let picked = selected_words(ui, text.id, &row.text);
+                out = Some((text.rect, accent_cell(ui, row, picked, 100)));
+            });
+        });
+        out.unwrap()
+    }
+    fn button(pos: Pos2, pressed: bool) -> Input {
+        Input::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+    #[test]
+    fn dragged_words_become_an_accent() {
+        let mut row: Segment = serde_json::from_value(serde_json::json!({
+            "start": 0., "end": 1., "text": "abc def\nghi", "model": "m", "revision": "r",
+            "review": false, "frame": "f", "crop": "c", "elapsed_ms": 0., "confidence": null,
+            "observations": 1
+        }))
+        .unwrap();
+        let ctx = egui::Context::default();
+        let (rect, none) = frame(&ctx, &mut row, vec![]);
+        assert!(none.is_none());
+        // From the start of the first line to its far end.
+        let (from, to) = (
+            rect.min + vec2(1., 10.),
+            pos2(rect.right() - 5., rect.top() + 10.),
+        );
+        frame(&ctx, &mut row, vec![Input::PointerMoved(from)]);
+        frame(&ctx, &mut row, vec![button(from, true)]);
+        frame(&ctx, &mut row, vec![Input::PointerMoved(to)]);
+        frame(&ctx, &mut row, vec![button(to, false)]);
+        // Clicking the button takes the focus from the text box but keeps what was picked.
+        let at = pos2(rect.left() + 20., rect.bottom() + 12.);
+        frame(&ctx, &mut row, vec![Input::PointerMoved(at)]);
+        frame(&ctx, &mut row, vec![button(at, true)]);
+        let (_, edit) = frame(&ctx, &mut row, vec![button(at, false)]);
+        let Some(AccentEdit::Add(range)) = edit else {
+            panic!("the button did not react");
+        };
+        assert_eq!(&row.text[range], "abc def");
+    }
 }

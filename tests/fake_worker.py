@@ -23,8 +23,13 @@ for line in sys.stdin:
             os._exit(7)
         if name == 'cancel':
             time.sleep(30)
+        if name == 'slow':
+            time.sleep(0.6)
         if name == 'error':
             print(json.dumps({'id':req['id'],'ok':False,'error':'controlled model failure'}),flush=True)
+            continue
+        if name == 'token_limit':
+            print(json.dumps({'id':req['id'],'ok':False,'error':'RuntimeError: OCR reached token limit; result withheld'}),flush=True)
             continue
         if name == 'bad_id':
             req['id'] += 1

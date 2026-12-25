@@ -112,3 +112,73 @@ fn windows_utf8_bom_settings_preserve_selected_model() -> anyhow::Result<()> {
     assert_eq!(s.python_executable(), ".venv-vl/Scripts/python.exe");
     Ok(())
 }
+#[test]
+fn token_limit_is_the_only_error_marked_unreadable() -> anyhow::Result<()> {
+    // The worker reports it as text, so the wording is a contract between the two sides.
+    assert!(include_str!("../worker/backends.py").contains(TOKEN_LIMIT_ERROR));
+    let tmp = tempfile::tempdir()?;
+    let c = AtomicBool::new(false);
+    let mut worker = Worker::start(&settings(), &c)?;
+    for (name, unreadable) in [("token_limit", true), ("error", false)] {
+        let p = tmp.path().join(format!("{name}.png"));
+        std::fs::write(&p, b"fixture")?;
+        let e = worker.recognize(&p, &c).unwrap_err();
+        assert_eq!(e.is::<Unreadable>(), unreadable, "{e}");
+    }
+    Ok(())
+}
+#[test]
+fn only_a_failed_worker_has_to_be_loaded_again() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let c = AtomicBool::new(false);
+    for (name, usable) in [
+        ("fine", true),
+        ("token_limit", true),
+        ("error", false),
+        ("bad_id", false),
+        ("exit", false),
+    ] {
+        let p = tmp.path().join(format!("{name}.png"));
+        std::fs::write(&p, b"fixture")?;
+        let mut w = Worker::start(&settings(), &c)?;
+        let _ = w.recognize(&p, &c);
+        assert_eq!(w.usable(), usable, "{name}");
+    }
+    Ok(())
+}
+/// Recognizes `image` and presses cancel while the worker is busy with it.
+fn cancel_during(w: &mut Worker, image: &std::path::Path) {
+    let c = Arc::new(AtomicBool::new(false));
+    let flag = c.clone();
+    let signal = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let now = std::time::Instant::now();
+    assert!(w.recognize(image, &c).is_err());
+    assert!(now.elapsed() < std::time::Duration::from_millis(500));
+    signal.join().unwrap();
+}
+#[test]
+fn cancelled_worker_is_reused_unless_it_is_stuck() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let image = |name: &str| -> anyhow::Result<std::path::PathBuf> {
+        let p = tmp.path().join(format!("{name}.png"));
+        std::fs::write(&p, b"fixture")?;
+        Ok(p)
+    };
+    let c = AtomicBool::new(false);
+    let mut w = Worker::start(&settings(), &c)?;
+    let (slow, fine, stuck) = (image("slow")?, image("fine")?, image("cancel")?);
+    for round in 0..2 {
+        cancel_during(&mut w, &slow);
+        assert!(w.usable());
+        // The late answer to the cancelled image must not be taken for this one.
+        assert_eq!(w.recognize(&fine, &c)?.text, (round * 2 + 2).to_string());
+    }
+    cancel_during(&mut w, &stuck);
+    assert!(w.usable());
+    cancel_during(&mut w, &fine);
+    assert!(!w.usable(), "no answer to either image");
+    Ok(())
+}

@@ -137,6 +137,20 @@ pub fn preserve_edit(row: &mut Segment, old_text: &str) {
     }
     row.edited = true;
 }
+/// Keeps a wording selectable after the row's text changes.
+pub fn keep_candidate(row: &mut Segment, text: &str) {
+    if !row.variants.iter().any(|v| v.text == text) {
+        row.variants.push(TextVariant {
+            text: text.into(),
+            observations: 0,
+            frame: row.frame.clone(),
+            crop: row.crop.clone(),
+            elapsed_ms: row.elapsed_ms,
+            confidence: row.confidence,
+            edited: false,
+        });
+    }
+}
 fn combine(rows: &[Segment], kind: &str) -> Segment {
     let mut result = rows[0].clone();
     let mut candidates: Vec<TextVariant> = Vec::new();
@@ -177,6 +191,23 @@ fn combine(rows: &[Segment], kind: &str) -> Segment {
     result.review |= rows.iter().any(|r| r.review) || candidates.len() > 1;
     result.edited = rows.iter().any(|r| r.edited);
     result.variants = candidates;
+    result.colors = rows.iter().find_map(|r| r.colors);
+    // One reading that is surely a subtitle settles it for all.
+    if rows.iter().any(|r| r.doubt.is_none()) {
+        result.doubt = None;
+    }
+    // Emphasis from the row whose words fit the chosen text best.
+    let fits = |r: &&Segment| {
+        let kept = r.accents.iter();
+        kept.filter(|a| result.text.contains(&a.text)).count()
+    };
+    let accents = rows
+        .iter()
+        .rev()
+        .max_by_key(fits)
+        .map(|r| r.accents.clone());
+    result.accents = accents.unwrap_or_default();
+    result.accents.retain(|a| result.text.contains(&a.text));
     result.merge_kind = Some(kind.into());
     result
 }

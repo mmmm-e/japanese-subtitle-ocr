@@ -1,5 +1,6 @@
 use crate::{
-    check, export, key, pipeline_tracks, probe, sample, OcrBackend, RegionTrack, Settings,
+    check, delete_frames, export, extract_tracks, key, probe, sample, skipped_notice, OcrBackend,
+    RegionTrack, Settings, SkippedFrame,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +33,7 @@ impl Format {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Ass => "ASS · 좌우 위치 포함",
+            Self::Ass => "ASS · 위치·색 포함",
             Self::Srt => "SRT · 시간 포함",
             Self::Txt => "TXT · 글만",
             Self::Json => "JSON · 검토용",
@@ -50,6 +51,37 @@ pub struct Plan {
     pub output_root: PathBuf,
     pub format: Format,
     pub items: Vec<Item>,
+    /// Folders and files that were left out because they could not be read.
+    #[serde(default)]
+    pub unreadable: Vec<PathBuf>,
+}
+impl Plan {
+    /// Sums up a search for the user.
+    pub fn notice(&self) -> String {
+        const SHOWN: usize = 3;
+        let mut text = format!(
+            "영상 {}개를 찾았습니다. 공통 영역과 저장 위치를 확인하고 시작하세요.",
+            self.items.len()
+        );
+        if !self.unreadable.is_empty() {
+            let name = |p: &PathBuf| {
+                p.strip_prefix(&self.input_root)
+                    .unwrap_or(p)
+                    .display()
+                    .to_string()
+            };
+            let names: Vec<_> = self.unreadable.iter().take(SHOWN).map(name).collect();
+            let more = match self.unreadable.len().saturating_sub(SHOWN) {
+                0 => String::new(),
+                more => format!(" 외 {more}곳"),
+            };
+            text += &format!(
+                " 읽을 수 없는 곳은 건너뛰었습니다: {}{more}",
+                names.join(", ")
+            );
+        }
+        text
+    }
 }
 #[derive(Clone)]
 pub struct Request {
@@ -85,6 +117,12 @@ pub enum Outcome {
     Saved {
         segments: usize,
         seconds: f64,
+        /// Frames left without a subtitle; the file is complete apart from these.
+        #[serde(default)]
+        skipped: Vec<SkippedFrame>,
+        /// Start times of subtitles that may be scenery read as text, if that was checked.
+        #[serde(default)]
+        doubts: Vec<f64>,
     },
     Skipped,
     Failed {
@@ -95,11 +133,52 @@ impl Outcome {
     pub fn label(&self) -> String {
         match self {
             Self::Pending => "대기".into(),
-            Self::Saved { segments, seconds } => {
-                format!("저장 완료 · {segments}개 · {seconds:.1}초")
+            Self::Saved {
+                segments,
+                seconds,
+                skipped,
+                doubts,
+            } => {
+                let mut label = format!("저장 완료 · {segments}개 · {seconds:.1}초");
+                if !skipped.is_empty() {
+                    label += &format!(" · 못 읽은 장면 {}장", skipped.len());
+                }
+                if !doubts.is_empty() {
+                    label += &format!(" · 배경 의심 {}개", doubts.len());
+                }
+                label
             }
             Self::Skipped => "기존 자막 건너뜀".into(),
             Self::Failed { .. } => "실패 · 상세 확인".into(),
+        }
+    }
+    /// What went wrong and what to do about it, for a tooltip.
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::Failed { error } => Some(error.clone()),
+            Self::Saved {
+                skipped, doubts, ..
+            } => {
+                let mut parts = Vec::new();
+                if !skipped.is_empty() {
+                    parts.push(format!(
+                        "{}\n저장된 자막이 있으므로 ‘이미 있는 자막은 건너뛰기’를 끄고 다시 실행해야 새로 읽습니다.",
+                        skipped_notice(skipped)
+                    ));
+                }
+                if !doubts.is_empty() {
+                    let shown = doubts.iter().take(10).map(|t| crate::timestamp(*t));
+                    let more = doubts.len().saturating_sub(10);
+                    parts.push(format!(
+                        "배경을 글자로 잘못 읽은 것으로 의심되는 자막 {}개도 그대로 저장했습니다. 확인할 시각: {}{}",
+                        doubts.len(),
+                        shown.collect::<Vec<_>>().join(" / "),
+                        if more > 0 { format!(" 외 {more}개") } else { String::new() }
+                    ));
+                }
+                (!parts.is_empty()).then(|| parts.join("\n\n"))
+            }
+            _ => None,
         }
     }
 }
@@ -183,14 +262,30 @@ pub fn scan(input: &Path, output: &Path, format: Format, cancel: &AtomicBool) ->
     let exclude_output = output_root.starts_with(&input_root);
     let mut folders = vec![input_root.clone()];
     let mut videos = Vec::new();
+    // Drives hold folders nobody may read; they must not hide the videos in the others.
+    let mut unreadable = Vec::new();
     while let Some(folder) = folders.pop() {
         check(cancel)?;
-        for entry in fs::read_dir(&folder)
-            .with_context(|| format!("폴더를 읽을 수 없습니다: {}", folder.display()))?
-        {
+        let entries = match fs::read_dir(&folder) {
+            Err(_) if folder != input_root => {
+                unreadable.push(folder);
+                continue;
+            }
+            entries => {
+                entries.with_context(|| format!("폴더를 읽을 수 없습니다: {}", folder.display()))?
+            }
+        };
+        for entry in entries {
             check(cancel)?;
-            let path = entry?.path();
-            let meta = fs::symlink_metadata(&path)?;
+            let Ok(entry) = entry else {
+                unreadable.push(folder.clone());
+                break;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                unreadable.push(path);
+                continue;
+            };
             if reparse(&meta) {
                 continue;
             }
@@ -205,6 +300,7 @@ pub fn scan(input: &Path, output: &Path, format: Format, cancel: &AtomicBool) ->
         }
     }
     videos.sort_by_key(|p| path_key(p));
+    unreadable.sort();
     let mut counts = HashMap::new();
     for path in &videos {
         let relative = path.strip_prefix(&input_root)?;
@@ -254,6 +350,7 @@ pub fn scan(input: &Path, output: &Path, format: Format, cancel: &AtomicBool) ->
         output_root,
         format,
         items,
+        unreadable,
     })
 }
 /// Verify each output directory after creation so a junction cannot redirect a write.
@@ -329,7 +426,6 @@ pub fn run(
         }
         notify(Event::Started(index));
         let start = Instant::now();
-        let mut inference_failed = false;
         let result = (|| -> Result<Outcome> {
             output_parent(plan, &item.output)?;
             if request.skip_existing && item.output.try_exists()? {
@@ -376,8 +472,7 @@ pub fn run(
                 phase: Phase::Recognizing,
                 fraction: Some(0.),
             });
-            let mut last = Instant::now();
-            let result = pipeline_tracks(
+            let result = extract_tracks(
                 &video,
                 &frames,
                 &request.tracks,
@@ -385,31 +480,41 @@ pub fn run(
                 backend.as_mut().unwrap().as_mut(),
                 hard_cancel,
                 |p, _| {
-                    if last.elapsed() >= Duration::from_millis(250) || p >= 1. {
-                        notify(Event::Progress {
-                            index,
-                            phase: Phase::Recognizing,
-                            fraction: Some(p),
-                        });
-                        last = Instant::now();
-                    }
+                    notify(Event::Progress {
+                        index,
+                        phase: Phase::Recognizing,
+                        fraction: Some(p),
+                    });
                 },
             );
-            if result.is_err() {
-                inference_failed = true;
-            }
-            let rows = result?;
+            let extraction = result?;
             check(hard_cancel)?;
             notify(Event::Progress {
                 index,
                 phase: Phase::Saving,
                 fraction: Some(1.),
             });
-            let saved = save(plan, &item.output, &rows, request.skip_existing)?;
+            let saved = save(
+                plan,
+                &item.output,
+                &extraction.segments,
+                request.skip_existing,
+            )?;
+            if request.settings.drop_frames {
+                // Only disk space is at stake, so the saved subtitles still count as done.
+                let _ = delete_frames(&video);
+            }
             Ok(if saved {
                 Outcome::Saved {
-                    segments: rows.len(),
+                    segments: extraction.segments.len(),
                     seconds: start.elapsed().as_secs_f64(),
+                    skipped: extraction.skipped,
+                    doubts: extraction
+                        .segments
+                        .iter()
+                        .filter(|r| r.doubt.is_some())
+                        .map(|r| r.start)
+                        .collect(),
                 }
             } else {
                 Outcome::Skipped
@@ -421,7 +526,7 @@ pub fn run(
                 error: format!("{e:#}"),
             },
         };
-        if inference_failed {
+        if backend.as_ref().is_some_and(|b| !b.usable()) {
             backend = None;
         }
         report.outcomes[index] = outcome.clone();

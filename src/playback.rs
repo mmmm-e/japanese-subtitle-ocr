@@ -245,6 +245,8 @@ impl Source for AudioSource {
 }
 struct Session {
     generation: u64,
+    source: (Video, Settings),
+    size: (u32, u32),
     cancel: Arc<AtomicBool>,
     processes: Vec<Process>,
     frames: Receiver<image::RgbaImage>,
@@ -277,27 +279,27 @@ impl Session {
         let scale = (1280. / v.width as f64).min(720. / v.height as f64).min(1.);
         let width = (v.width as f64 * scale).round().max(1.) as u32;
         let height = (v.height as f64 * scale).round().max(1.) as u32;
+        // Before the first picture FFmpeg may treat that picture as time zero, so say when it is due.
+        let lead = v.delay - start;
+        let place = if lead > 0. {
+            format!("setpts=PTS-STARTPTS+{lead}/TB,")
+        } else {
+            String::new()
+        };
         std::fs::create_dir_all(".cache")?;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(".cache/playback.log")?;
         let mut child = command(&s.ffmpeg)
-            .args([
-                "-v",
-                "error",
-                "-noautorotate",
-                "-ss",
-                &start.to_string(),
-                "-i",
-            ])
+            .args(["-v", "error", "-ss", &start.to_string(), "-i"])
             .arg(&v.path)
             .args([
                 "-map",
                 "0:v:0",
                 "-an",
                 "-vf",
-                &format!("scale={width}:{height},fps=30:start_time=0"),
+                &format!("{place}scale={width}:{height},fps=30:start_time=0"),
                 "-t",
                 &(v.duration - start).to_string(),
                 "-f",
@@ -329,6 +331,8 @@ impl Session {
         });
         let mut result = Self {
             generation: 0,
+            source: (v.clone(), s.clone()),
+            size: (width, height),
             cancel,
             processes: vec![video],
             frames,
@@ -451,6 +455,26 @@ impl Session {
             }
         }
     }
+    /// No picture begins between the start and the end of the video, as within the last one or
+    /// where only the sound goes on. Shows the last picture; that is the end, not a failure.
+    fn finish_empty(&mut self, slot: &FrameSlot) -> Result<bool> {
+        let Some(status) = self.processes[0].0.try_wait()? else {
+            return Ok(true);
+        };
+        if !status.success() {
+            anyhow::bail!("Playback decoder failed: {status}. See .cache/playback.log");
+        }
+        let (video, settings) = &self.source;
+        let last = crate::preview(video, self.start, settings, &self.cancel)
+            .context("Playback returned no frames. See .cache/playback.log")?;
+        let (width, height) = self.size;
+        let image = last
+            .resize_exact(width, height, image::imageops::FilterType::Triangle)
+            .to_rgba8();
+        let time = self.duration;
+        *slot.lock().unwrap() = Some((self.generation, DisplayFrame { time, image }));
+        Ok(false)
+    }
     fn position(&self) -> f64 {
         if self.audio.is_some() {
             self.start
@@ -523,10 +547,11 @@ impl Session {
             }
         }
         if !self.ready {
-            if self.eof {
-                anyhow::bail!("Playback returned no frames. See .cache/playback.log");
-            }
-            return Ok(true);
+            return if self.eof {
+                self.finish_empty(slot)
+            } else {
+                Ok(true)
+            };
         }
         if self.eof {
             if let Some(status) = self.processes[0].0.try_wait()? {

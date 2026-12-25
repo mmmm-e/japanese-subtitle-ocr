@@ -17,6 +17,9 @@ fn row(lane: SubtitleLane, start: f64, end: f64, text: &str) -> Segment {
         variants: vec![],
         merge_kind: None,
         edited: false,
+        colors: None,
+        accents: vec![],
+        doubt: None,
     }
 }
 #[test]
