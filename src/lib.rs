@@ -15,10 +15,12 @@ use std::{
 };
 pub const MODEL: &str = "muscgab/manga-ocr-base-CPT";
 pub const PADDLE_MODEL: &str = "PaddlePaddle/PaddleOCR-VL-1.6";
+pub const HAYAI_MODEL: &str = "JustANormalTinkerer/hayai-ocr-v2.7-supernova";
 pub fn model_label(id: &str) -> &str {
     match id {
         MODEL => "Manga OCR CPT v2",
         PADDLE_MODEL => "PaddleOCR-VL 1.6",
+        HAYAI_MODEL => "Hayai OCR v2.7",
         other => other,
     }
 }
@@ -110,7 +112,7 @@ pub struct Settings {
     pub vl_python: String,
     pub vl_max_pixels: u32,
     pub vl_max_tokens: u32,
-    /// Paddle only. Omitted while off so existing OCR cache keys stay valid.
+    /// Not for CPT, which decides by itself. Omitted while off so existing OCR cache keys stay valid.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub detect_text: bool,
     /// White text with a colored outline only. Omitted while off, like `detect_text`.
@@ -172,8 +174,12 @@ impl Settings {
         fs::rename(draft, path)?;
         Ok(())
     }
+    /// Whether the model shares Paddle's Python environment and choice of text detection.
+    pub fn beside_paddle(&self) -> bool {
+        [PADDLE_MODEL, HAYAI_MODEL].contains(&self.model.as_str())
+    }
     pub fn python_executable(&self) -> &str {
-        if self.model == PADDLE_MODEL {
+        if self.beside_paddle() {
             &self.vl_python
         } else {
             &self.python
@@ -645,7 +651,7 @@ impl Worker {
             info: serde_json::Value::Null,
         };
         w.info = w.rpc(
-            serde_json::json!({"op":"init","model":s.model,"revision":s.revision,"device":s.device,"max_pixels":s.vl_max_pixels,"max_new_tokens":s.vl_max_tokens,"detect":s.detect_text && s.model == PADDLE_MODEL,"outlined_only":s.outlined_only}),
+            serde_json::json!({"op":"init","model":s.model,"revision":s.revision,"device":s.device,"max_pixels":s.vl_max_pixels,"max_new_tokens":s.vl_max_tokens,"detect":s.detect_text && s.beside_paddle(),"outlined_only":s.outlined_only}),
             c,
             1800,
         )?;
@@ -921,7 +927,7 @@ pub fn skipped_notice(skipped: &[SkippedFrame]) -> String {
         times.push(format!("외 {}장", skipped.len() - SHOWN));
     }
     format!(
-        "출력 길이 상한에 걸린 {}장은 다 읽지 못했습니다. 확인할 시각: {}. 표와 JSON에는 ‘{FAILED_TEXT}’로 남고 ASS·SRT·TXT에는 들어가지 않습니다. 출력 상한을 올리거나 영역을 줄이면 다시 읽을 수 있습니다.",
+        "출력 길이 상한에 걸린 {}장은 다 읽지 못했습니다. 확인할 시각: {}. 표와 JSON에는 ‘{FAILED_TEXT}’로 남고 ASS·SRT·TXT에는 들어가지 않습니다. 영역을 줄이거나 Paddle의 출력 상한을 올리면 다시 읽을 수 있습니다.",
         skipped.len(),
         times.join(" / ")
     )

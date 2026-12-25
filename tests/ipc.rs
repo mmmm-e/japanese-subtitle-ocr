@@ -123,6 +123,27 @@ fn windows_utf8_bom_settings_preserve_selected_model() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
+fn hayai_runs_beside_paddle_and_only_where_the_worker_knows_it() -> anyhow::Result<()> {
+    let worker = include_str!("../worker/backends.py");
+    for id in [MODEL, PADDLE_MODEL, HAYAI_MODEL] {
+        assert!(worker.contains(&format!(" = \"{id}\"\n")), "{id}");
+        assert_ne!(model_label(id), id);
+    }
+    let c = AtomicBool::new(false);
+    let mut s = settings();
+    let detects = |s: &Settings| {
+        anyhow::Ok(Worker::start(s, &c)?.info["inference"]["detect"] == serde_json::json!(true))
+    };
+    s.detect_text = true;
+    assert!(!detects(&s)?, "CPT decides by itself");
+    s.vl_python = std::mem::replace(&mut s.python, "missing".into());
+    s.model = HAYAI_MODEL.into();
+    assert!(detects(&s)?);
+    s.detect_text = false;
+    assert!(!detects(&s)?);
+    Ok(())
+}
+#[test]
 fn the_mark_of_a_failure_is_the_same_on_both_sides() {
     let worker = include_str!("../worker/detector.py");
     assert!(worker.contains(&format!("FAILED_TEXT = \"{FAILED_TEXT}\"")));

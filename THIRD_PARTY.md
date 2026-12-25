@@ -5,6 +5,7 @@
 | 구성요소 | 출처 / 라이선스 확인 |
 | --- | --- |
 | PaddleOCR-VL 1.6 모델 | [공식 모델 카드](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) — Apache-2.0 표기 |
+| Hayai OCR v2.7 모델·코드 | [공식 모델 카드](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) — Apache-2.0 표기. 사용자가 고를 때만 내려받아 실행 |
 | PP-OCRv6 manga 검출 모델 | [모델 카드](https://huggingface.co/Kellenok/PP-OCRv6_manga) — Apache-2.0 표기 |
 | Manga OCR CPT 모델 | [공식 모델 저장소](https://huggingface.co/muscgab/manga-ocr-base-CPT)의 모델 카드 및 라이선스 확인 |
 | manga-ocr | [공식 저장소](https://github.com/kha-white/manga-ocr)의 라이선스 확인 |

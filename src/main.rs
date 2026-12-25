@@ -236,7 +236,7 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                             crop.save(&p)?;
                             let result = w.recognize(&p, &cancel)?;
                             let advice = if has_failed(&result.text) {
-                                "\n끝까지 읽지 못했습니다. 영역을 줄이거나 출력 상한을 올려 다시 시험하세요."
+                                "\n끝까지 읽지 못했습니다. 영역을 줄이거나 Paddle이라면 출력 상한을 올려 다시 시험하세요."
                             } else {
                                 ""
                             };
@@ -329,6 +329,7 @@ fn short_model(id: &str) -> &str {
     match id {
         MODEL => "Manga OCR",
         PADDLE_MODEL => "PaddleOCR",
+        HAYAI_MODEL => "Hayai OCR",
         other => other.rsplit('/').next().unwrap_or(other),
     }
 }
@@ -1132,14 +1133,14 @@ impl Studio {
         ui.add_enabled_ui(!self.busy,|ui| {
             theme::card(ui,"모델",|ui| {
             egui::ComboBox::from_label("OCR 모델").selected_text(model_label(&self.settings.model)).show_ui(ui,|ui| {
-                for id in [PADDLE_MODEL,MODEL] {
+                for id in [PADDLE_MODEL,MODEL,HAYAI_MODEL] {
                     if ui.selectable_value(&mut self.settings.model,id.into(),model_label(id)).changed(){
                         self.settings.revision="main".into();
                         self.device_info="선택 모델을 바꿨습니다. 모델 준비 버튼으로 실제 장치를 확인하세요.".into();
                     }
                 }
             });
-            if self.show_setting_help {ui.small(if self.settings.model==PADDLE_MODEL {"컬러·여러 줄 영역을 시험할 수 있습니다. CPT보다 느릴 수 있으며 결과 검토가 필요합니다."}else{"가벼운 일본어 인식 모델입니다. 세로 자막 튜닝 모델(models 폴더)이 있으면 영역 안의 글자를 자동 검출해 읽으므로 영역을 넉넉히 잡아도 됩니다. 없으면 한 줄에 가까운 영역으로 시험하세요."});}
+            if self.show_setting_help {ui.small(if self.settings.model==HAYAI_MODEL {"만화 글자 시험에서 점수가 높은 모델입니다. 방송 자막에서는 비교한 자료가 없으니 다른 모델과 같은 장면으로 견주어 보세요. 처음 준비할 때 약 630MB를 내려받습니다."}else if self.settings.model==PADDLE_MODEL {"컬러·여러 줄 영역을 시험할 수 있습니다. CPT보다 느릴 수 있으며 결과 검토가 필요합니다."}else{"가벼운 일본어 인식 모델입니다. 세로 자막 튜닝 모델(models 폴더)이 있으면 영역 안의 글자를 자동 검출해 읽으므로 영역을 넉넉히 잡아도 됩니다. 없으면 한 줄에 가까운 영역으로 시험하세요."});}
             egui::ComboBox::from_label("처리 장치").selected_text(match self.settings.device.as_str(){"cuda"=>"NVIDIA GPU (CUDA)","cpu"=>"CPU",_=>"자동 · GPU 우선"}).show_ui(ui,|ui| {
                 for (id,label) in [("auto","자동 · GPU 우선"),("cuda","NVIDIA GPU (CUDA)"),("cpu","CPU")] {ui.selectable_value(&mut self.settings.device,id.into(),label);}
             });
@@ -1158,7 +1159,6 @@ impl Studio {
                 ui.add(egui::Slider::new(&mut self.settings.vl_max_pixels,65536..=1605632).text("픽셀 면적"));
                 ui.horizontal_wrapped(|ui| {for (value,label) in [(501760,"0.5MP 절약"),(1003520,"1.0MP 기본"),(1605632,"1.6MP 세밀")]{if ui.small_button(label).clicked(){self.settings.vl_max_pixels=value;}}});
                 guide::hint(ui,"pixels",self.show_setting_help);
-                ui.checkbox(&mut self.settings.detect_text,"글자 영역 자동 검출 후 인식");guide::hint(ui,"detect",self.show_setting_help);
                 ui.add_space(6.);
                 ui.add(egui::Slider::new(&mut self.settings.vl_max_tokens,16..=1024).text("출력 상한 (토큰)"));
                 guide::hint(ui,"tokens",self.show_setting_help);
@@ -1169,6 +1169,7 @@ impl Studio {
                 }
             });}
             theme::card(ui,"읽을 글자 고르기",|ui| {
+            if self.settings.beside_paddle() {ui.checkbox(&mut self.settings.detect_text,"글자 영역 자동 검출 후 인식");guide::hint(ui,"detect",self.show_setting_help);}
             ui.checkbox(&mut self.settings.outlined_only,"테두리 있는 흰 글자만 인식");guide::hint(ui,"outline",self.show_setting_help);
             });
             theme::card(ui,"이미지 전처리",|ui| {
@@ -1193,10 +1194,11 @@ impl Studio {
             ui.checkbox(&mut self.settings.colors,"글자색·테두리색 찾기");guide::hint(ui,"colors",self.show_setting_help);
             });
             ui.collapsing("고급 설정 · 모델 버전 / 실행 경로",|ui| {
-                ui.label("모델 버전 (보통 main 유지)");ui.text_edit_singleline(&mut self.settings.revision);
-                ui.small("특정 모델 커밋으로 고정할 때만 바꾸세요. 숫자가 크다고 정확도가 오르는 값이 아닙니다.");
-                for (label,value) in [("Python · CPT용",&mut self.settings.python),("Python · Paddle용",&mut self.settings.vl_python),("OCR 워커 파일",&mut self.settings.worker),("FFmpeg 실행 파일",&mut self.settings.ffmpeg),("FFprobe 실행 파일",&mut self.settings.ffprobe)]{ui.label(label);ui.text_edit_singleline(value);}
-                ui.small("CPT는 .venv, Paddle은 .venv-vl을 사용합니다. 경로에 따옴표나 실행 인수를 붙이지 마세요. 정상 실행된다면 바꾸지 않아도 됩니다.");
+                if self.settings.model==HAYAI_MODEL {ui.small("Hayai는 제작자의 코드를 함께 실행하므로, 내용을 확인한 버전으로 고정했습니다.");}
+                else {ui.label("모델 버전 (보통 main 유지)");ui.text_edit_singleline(&mut self.settings.revision);
+                ui.small("특정 모델 커밋으로 고정할 때만 바꾸세요. 숫자가 크다고 정확도가 오르는 값이 아닙니다.");}
+                for (label,value) in [("Python · CPT용",&mut self.settings.python),("Python · Paddle·Hayai용",&mut self.settings.vl_python),("OCR 워커 파일",&mut self.settings.worker),("FFmpeg 실행 파일",&mut self.settings.ffmpeg),("FFprobe 실행 파일",&mut self.settings.ffprobe)]{ui.label(label);ui.text_edit_singleline(value);}
+                ui.small("CPT는 .venv, Paddle과 Hayai는 .venv-vl을 사용합니다. 경로에 따옴표나 실행 인수를 붙이지 마세요. 정상 실행된다면 바꾸지 않아도 됩니다.");
             });
         });
         ui.separator();

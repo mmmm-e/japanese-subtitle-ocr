@@ -5,6 +5,9 @@ from pathlib import Path
 
 MANGA = "muscgab/manga-ocr-base-CPT"
 PADDLE_VL = "PaddlePaddle/PaddleOCR-VL-1.6"
+HAYAI = "JustANormalTinkerer/hayai-ocr-v2.7-supernova"
+# The repository brings its own model code. Only the commit that was read through is ever run.
+HAYAI_REVISION = "d57661b3e03e3b60f2814a1c039b31e06091f8b0"
 # Optional local fine-tune of MANGA for outlined vertical subtitles; never downloaded.
 SUBTITLE_WEIGHTS = Path(__file__).resolve().parent.parent / "models" / "manga-ocr-cpt-subtitle"
 
@@ -25,7 +28,10 @@ def vl_options(request):
 
 def subtitle_text(decoded):
     """The tokenizer spells ellipses and punctuation in ASCII; restore subtitle forms."""
-    text = "".join(decoded.split())
+    return restore_punctuation("".join(decoded.split()))
+
+
+def restore_punctuation(text):
     text = re.sub(r"\.{2,}", lambda dots: "…" * max(1, round(len(dots[0]) / 3)), text)
     return text.translate(str.maketrans("!?()~", "！？（）〜"))
 
@@ -116,10 +122,82 @@ class PaddleVLBackend:
         return self.processor.decode(generated, skip_special_tokens=True).strip()
 
 
+def is_scenery(text):
+    """Hayai never answers that there is no text. On 200 pictures without a caption it wrote
+    marks (164), a lone katakana (25) or Korean (5), hardly ever anything a caption would say."""
+    if re.search("[가-힣]", text):
+        text = re.sub("[0-9A-Za-z]", "", text)
+    letters = re.sub("[^0-9A-Za-z０-９Ａ-Ｚａ-ｚぁ-ゖァ-ヺーｦ-ﾟ々㐀-䶿一-鿿]", "", text)
+    return re.fullmatch("ー*|[ァ-ヺ]", letters) is not None
+
+
+class TokenCounter:
+    """What Hayai's generate() uses of a tokenizer. It returns cut-off text like any other;
+    only the number of tokens gives it away. No attribute may be called `tokenizer`: generate()
+    would take that instead."""
+
+    def __init__(self, tokenizer):
+        self.wrapped, self.count = tokenizer, 0
+        self.bos_token_id, self.eos_token_id, self.pad_token_id = map(
+            tokenizer.token_to_id, ("<bos>", "<eos>", "<pad>"))
+
+    def decode(self, tokens, skip_special_tokens=True):
+        self.count = len(tokens)
+        return self.wrapped.decode(tokens, skip_special_tokens=skip_special_tokens)
+
+
+class HayaiBackend:
+    needs_detection = False
+    max_tokens = 128
+
+    def __init__(self, local, device, request):
+        import torch
+        from safetensors.torch import load_file
+        from tokenizers import Tokenizer
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+        model_class = get_class_from_dynamic_module("modeling_hayai.HayaiModel", local)
+        config = model_class.config_class.from_pretrained(local)
+        # The library's defaults. Without this the model fetches the same from another repository.
+        config.vision_config = {}
+        self.model = model_class(config)
+        # from_pretrained() would only warn about missing weights and read with random ones.
+        missing = self.model.load_state_dict(load_file(Path(local) / "model.safetensors")).missing_keys
+        if missing:
+            raise RuntimeError(f"Hayai weights do not fit this transformers version: {missing[:3]}")
+        self.model.to(device).eval()
+        self.dtype = torch.float16 if device == "cuda" else torch.float32
+        self.patches = get_class_from_dynamic_module("processing_hayai.HayaiImageProcessor", local)()
+        self.tokens = TokenCounter(Tokenizer.from_file(str(Path(local) / "tokenizer.json")))
+        self.inference = {"adapter": "hayai-v2.7-v1", "max_patches": "auto",
+                          "max_new_tokens": self.max_tokens, "dtype": str(self.dtype)}
+
+    def recognize(self, image):
+        inputs = self.patches([image.convert("RGB")], device=self.model.device, dtype=self.dtype)
+        text = self.model.generate(
+            inputs["pixel_values"], inputs["pixel_attention_mask"], inputs["spatial_shapes"], self.tokens,
+            max_new_tokens=self.max_tokens, dtype=self.dtype, use_cuda_graph=False)[0]
+        if is_scenery(text):
+            return ""
+        if self.tokens.count >= self.max_tokens:
+            raise TokenLimitError("OCR reached token limit; result withheld to avoid truncated subtitles. Crop a smaller region.")
+        # Only words in Latin letters are separated by spaces.
+        return re.sub(r"(?<![!-~])\s+|\s+(?![!-~])", "", restore_punctuation(text))
+
+
+def download_source(model_id, revision):
+    """(revision, file patterns) to fetch. Code comes along only where it is needed and known."""
+    patterns = ["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken"]
+    if model_id == HAYAI:
+        return HAYAI_REVISION, patterns + ["*.py"]
+    return revision, patterns
+
+
 def load_backend(model_id, local, device, request):
     if model_id == MANGA:
         tuned = (SUBTITLE_WEIGHTS / "model.safetensors").is_file()
         return (SubtitleBackend if tuned else MangaBackend)(local, device, request)
     if model_id == PADDLE_VL:
         return PaddleVLBackend(local, device, request)
+    if model_id == HAYAI:
+        return HayaiBackend(local, device, request)
     raise ValueError(f"Unsupported OCR model: {model_id}")

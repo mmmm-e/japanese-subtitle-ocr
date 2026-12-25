@@ -7,7 +7,7 @@ import time
 import traceback
 from pathlib import Path
 from importlib.metadata import version
-from backends import MANGA, PADDLE_VL, load_backend, vl_options
+from backends import HAYAI, MANGA, PADDLE_VL, download_source, load_backend, vl_options
 from detector import TextDetector, read
 
 sys.stdin.reconfigure(encoding="utf-8")
@@ -26,7 +26,7 @@ def dispatch(req):
         return {"shutdown": True}
     if op == "init":
         model_id = req.get("model", MANGA)
-        if model_id not in (MANGA, PADDLE_VL):
+        if model_id not in (MANGA, PADDLE_VL, HAYAI):
             raise ValueError(f"Unsupported OCR model: {model_id}")
         if model_id == PADDLE_VL:
             vl_options(req)
@@ -47,8 +47,8 @@ def dispatch(req):
         gc.collect()
         if available:
             torch.cuda.empty_cache()
-        local = snapshot_download(model_id, revision=req.get("revision", "main"),
-                                  allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken"])
+        revision, patterns = download_source(model_id, req.get("revision", "main"))
+        local = snapshot_download(model_id, revision=revision, allow_patterns=patterns)
         engine = load_backend(model_id, local, device, req)
         outlined = bool(req.get("outlined_only"))
         detector = TextDetector(outlined) if outlined or req.get("detect") or engine.needs_detection else None
@@ -66,7 +66,7 @@ def dispatch(req):
                 "capabilities": {"input": "cropped_text_image", "gpu": True,
                     "confidence": False, "max_concurrency": 1,
                     "internal_grayscale": model_id == MANGA,
-                    "multiline_input": model_id == PADDLE_VL or engine.needs_detection,
+                    "multiline_input": model_id != MANGA or engine.needs_detection,
                     "multiline_reliable": False}}
         return info
     if op == "ocr":
