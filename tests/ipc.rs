@@ -123,9 +123,9 @@ fn windows_utf8_bom_settings_preserve_selected_model() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
-fn hayai_runs_beside_paddle_and_only_where_the_worker_knows_it() -> anyhow::Result<()> {
+fn every_model_is_known_to_the_worker_and_runs_in_its_own_environment() -> anyhow::Result<()> {
     let worker = include_str!("../worker/backends.py");
-    for id in [MODEL, PADDLE_MODEL, HAYAI_MODEL] {
+    for id in [MODEL, PADDLE_MODEL, PADDLE_MANGA_MODEL, HAYAI_MODEL] {
         assert!(worker.contains(&format!(" = \"{id}\"\n")), "{id}");
         assert_ne!(model_label(id), id);
     }
@@ -137,8 +137,10 @@ fn hayai_runs_beside_paddle_and_only_where_the_worker_knows_it() -> anyhow::Resu
     s.detect_text = true;
     assert!(!detects(&s)?, "CPT decides by itself");
     s.vl_python = std::mem::replace(&mut s.python, "missing".into());
-    s.model = HAYAI_MODEL.into();
-    assert!(detects(&s)?);
+    for id in [HAYAI_MODEL, PADDLE_MANGA_MODEL] {
+        s.model = id.into();
+        assert!(detects(&s)?, "{id}");
+    }
     s.detect_text = false;
     assert!(!detects(&s)?);
     Ok(())

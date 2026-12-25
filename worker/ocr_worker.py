@@ -7,7 +7,7 @@ import time
 import traceback
 from pathlib import Path
 from importlib.metadata import version
-from backends import HAYAI, MANGA, PADDLE_VL, download_source, load_backend, vl_options
+from backends import MANGA, MODELS, PADDLES, download_source, load_backend, vl_options
 from detector import TextDetector, read
 
 sys.stdin.reconfigure(encoding="utf-8")
@@ -26,9 +26,9 @@ def dispatch(req):
         return {"shutdown": True}
     if op == "init":
         model_id = req.get("model", MANGA)
-        if model_id not in (MANGA, PADDLE_VL, HAYAI):
+        if model_id not in MODELS:
             raise ValueError(f"Unsupported OCR model: {model_id}")
-        if model_id == PADDLE_VL:
+        if model_id in PADDLES:
             vl_options(req)
         import torch
         from transformers.utils import logging as hf_logging

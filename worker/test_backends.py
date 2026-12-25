@@ -1,6 +1,9 @@
 ﻿import unittest
 import re
-from backends import (HAYAI, MANGA, HayaiBackend, SubtitleBackend, TokenCounter, TokenLimitError,
+from pathlib import Path
+from unittest import mock
+import backends
+from backends import (HAYAI, MANGA, MODELS, PADDLE_VL, PADDLE_MANGA, HayaiBackend, SubtitleBackend, TokenCounter, TokenLimitError,
                       download_source, is_scenery, load_backend, subtitle_text, vl_options)
 
 class Picture:
@@ -81,6 +84,29 @@ class BackendOptionsTest(unittest.TestCase):
             self.assertFalse(is_scenery(text), text)
         # A loop on scenery is no caption that was cut off.
         self.assertEqual(hayai("가수,가수,가수", tokens=HayaiBackend.max_tokens).recognize(Picture()), "")
+
+    def test_every_model_has_its_adapter(self):
+        names = ("MangaBackend", "PaddleVLBackend", "PaddleMangaBackend", "HayaiBackend")
+        for model_id, name in zip(MODELS, names, strict=True):
+            with mock.patch.object(backends, name) as adapter:
+                self.assertIs(load_backend(model_id, "local", "cpu", {}), adapter.return_value)
+
+    def test_the_manga_version_of_paddle(self):
+        revision, patterns = download_source(PADDLE_MANGA, "main")
+        self.assertRegex(revision, "^[0-9a-f]{40}$")
+        self.assertEqual(patterns, ["v1.2/*"])
+        library = mock.MagicMock()
+        with mock.patch.dict("sys.modules", {"torch": library, "transformers": library}):
+            usual, manga = (load_backend(m, "local", "cpu", {}) for m in (PADDLE_VL, PADDLE_MANGA))
+        loaded = [str(call.args[0]) for call in library.AutoProcessor.from_pretrained.call_args_list]
+        self.assertEqual([Path(p).parts for p in loaded], [("local",), ("local", "v1.2")])
+        # Results stored for 1.6 are found by this name.
+        self.assertEqual(usual.inference["adapter"], "paddle-vl-1.6-v1")
+        self.assertEqual(manga.inference["adapter"], "paddle-vl-1.8-manga-v1")
+        for read, shown in (("本当<rt>ほんとう</rt>に\n大丈夫<rt>だいじょうぶ</rt>?", "本当に\n大丈夫？"),
+                            ("帰<rt>かえ", "帰"), ("", "")):
+            with mock.patch.object(backends.PaddleVLBackend, "recognize", return_value=read):
+                self.assertEqual(manga.recognize(None), shown)
 
     def test_unknown_model_is_not_silently_replaced(self):
         with self.assertRaisesRegex(ValueError, "Unsupported"):

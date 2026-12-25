@@ -5,9 +5,16 @@ from pathlib import Path
 
 MANGA = "muscgab/manga-ocr-base-CPT"
 PADDLE_VL = "PaddlePaddle/PaddleOCR-VL-1.6"
+# PaddleOCR-VL 1.8 trained further on manga: vertical text, lettering, furigana.
+PADDLE_MANGA = "sorryhyun/paddleocr-vl-1.8-manga-ft"
+PADDLE_MANGA_FOLDER = "v1.2"
 HAYAI = "JustANormalTinkerer/hayai-ocr-v2.7-supernova"
-# The repository brings its own model code. Only the commit that was read through is ever run.
-HAYAI_REVISION = "d57661b3e03e3b60f2814a1c039b31e06091f8b0"
+# The only commits in use, whatever the settings say. Hayai brings its own model code, which was
+# read through at this one; the other repository holds several releases side by side.
+PINNED = {HAYAI: "d57661b3e03e3b60f2814a1c039b31e06091f8b0",
+          PADDLE_MANGA: "0c98ed584afb246dadb7ab69af5df31e5c4f5764"}
+PADDLES = (PADDLE_VL, PADDLE_MANGA)
+MODELS = (MANGA, *PADDLES, HAYAI)
 # Optional local fine-tune of MANGA for outlined vertical subtitles; never downloaded.
 SUBTITLE_WEIGHTS = Path(__file__).resolve().parent.parent / "models" / "manga-ocr-cpt-subtitle"
 
@@ -84,6 +91,9 @@ class SubtitleBackend(MangaBackend):
 
 class PaddleVLBackend:
     needs_detection = False
+    adapter = "paddle-vl-1.6-v1"
+    # Left as in the model's own settings.
+    generation = {}
 
     def __init__(self, local, device, request):
         import torch
@@ -94,7 +104,7 @@ class PaddleVLBackend:
         self.model = AutoModelForImageTextToText.from_pretrained(
             local, dtype=dtype, attn_implementation="sdpa", trust_remote_code=False,
         ).to(device).eval()
-        self.inference = {"adapter": "paddle-vl-1.6-v1", "prompt": "OCR:",
+        self.inference = {"adapter": self.adapter, "prompt": "OCR:",
                           "max_pixels": self.max_pixels,
                           "max_new_tokens": self.max_tokens, "do_sample": False,
                           "dtype": str(dtype), "attention": "sdpa"}
@@ -113,7 +123,7 @@ class PaddleVLBackend:
             }},
         ).to(self.model.device)
         outputs = self.model.generate(**inputs, max_new_tokens=self.max_tokens,
-                                      do_sample=False, num_beams=1)
+                                      do_sample=False, num_beams=1, **self.generation)
         generated = outputs[0, inputs["input_ids"].shape[-1]:]
         eos = self.model.generation_config.eos_token_id
         eos = eos if isinstance(eos, list) else [eos]
@@ -129,6 +139,17 @@ def is_scenery(text):
         text = re.sub("[0-9A-Za-z]", "", text)
     letters = re.sub("[^0-9A-Za-z０-９Ａ-Ｚａ-ｚぁ-ゖァ-ヺーｦ-ﾟ々㐀-䶿一-鿿]", "", text)
     return re.fullmatch("ー*|[ァ-ヺ]", letters) is not None
+
+
+class PaddleMangaBackend(PaddleVLBackend):
+    adapter = "paddle-vl-1.8-manga-v1"
+    # The model's own settings turn this off, which only makes it slower.
+    generation = {"use_cache": True}
+
+    def recognize(self, image):
+        # Readings above the kanji come as <rt>…</rt> behind them. Lines are kept.
+        text = re.sub(r"<rt>.*?(</rt>|$)", "", super().recognize(image))
+        return restore_punctuation(text)
 
 
 class TokenCounter:
@@ -188,8 +209,10 @@ def download_source(model_id, revision):
     """(revision, file patterns) to fetch. Code comes along only where it is needed and known."""
     patterns = ["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken"]
     if model_id == HAYAI:
-        return HAYAI_REVISION, patterns + ["*.py"]
-    return revision, patterns
+        patterns = patterns + ["*.py"]
+    if model_id == PADDLE_MANGA:
+        patterns = [f"{PADDLE_MANGA_FOLDER}/*"]
+    return PINNED.get(model_id, revision), patterns
 
 
 def load_backend(model_id, local, device, request):
@@ -198,6 +221,8 @@ def load_backend(model_id, local, device, request):
         return (SubtitleBackend if tuned else MangaBackend)(local, device, request)
     if model_id == PADDLE_VL:
         return PaddleVLBackend(local, device, request)
+    if model_id == PADDLE_MANGA:
+        return PaddleMangaBackend(str(Path(local) / PADDLE_MANGA_FOLDER), device, request)
     if model_id == HAYAI:
         return HayaiBackend(local, device, request)
     raise ValueError(f"Unsupported OCR model: {model_id}")

@@ -15,11 +15,13 @@ use std::{
 };
 pub const MODEL: &str = "muscgab/manga-ocr-base-CPT";
 pub const PADDLE_MODEL: &str = "PaddlePaddle/PaddleOCR-VL-1.6";
+pub const PADDLE_MANGA_MODEL: &str = "sorryhyun/paddleocr-vl-1.8-manga-ft";
 pub const HAYAI_MODEL: &str = "JustANormalTinkerer/hayai-ocr-v2.7-supernova";
 pub fn model_label(id: &str) -> &str {
     match id {
         MODEL => "Manga OCR CPT v2",
         PADDLE_MODEL => "PaddleOCR-VL 1.6",
+        PADDLE_MANGA_MODEL => "PaddleOCR-VL 1.8 만화용",
         HAYAI_MODEL => "Hayai OCR v2.7",
         other => other,
     }
@@ -176,7 +178,14 @@ impl Settings {
     }
     /// Whether the model shares Paddle's Python environment and choice of text detection.
     pub fn beside_paddle(&self) -> bool {
-        [PADDLE_MODEL, HAYAI_MODEL].contains(&self.model.as_str())
+        self.is_paddle() || self.model == HAYAI_MODEL
+    }
+    pub fn is_paddle(&self) -> bool {
+        [PADDLE_MODEL, PADDLE_MANGA_MODEL].contains(&self.model.as_str())
+    }
+    /// Whether the worker uses one tested version, whatever `revision` says.
+    pub fn pinned(&self) -> bool {
+        [PADDLE_MANGA_MODEL, HAYAI_MODEL].contains(&self.model.as_str())
     }
     pub fn python_executable(&self) -> &str {
         if self.beside_paddle() {

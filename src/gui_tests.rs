@@ -833,7 +833,7 @@ fn a_font_put_into_the_folder_is_there_on_return() {
 }
 
 #[test]
-fn hayai_can_be_chosen_and_keeps_its_version() {
+fn every_model_can_be_chosen_with_the_settings_it_has() {
     let mut gui = Gui::new();
     gui.size.y = 2400.;
     let detect = "글자 영역 자동 검출 후 인식";
@@ -853,6 +853,18 @@ fn hayai_can_be_chosen_and_keeps_its_version() {
     assert!(gui.app.settings.detect_text);
     gui.press("Hayai OCR v2.7");
     gui.press("PaddleOCR-VL 1.6");
-    gui.rest(3);
-    assert!(gui.seen("Paddle 모델 세부 설정").is_some() && gui.seen(detect).is_some());
+    for (id, next) in [
+        (PADDLE_MODEL, "PaddleOCR-VL 1.8 만화용"),
+        (PADDLE_MANGA_MODEL, ""),
+    ] {
+        gui.rest(3);
+        assert_eq!(gui.app.settings.model, id);
+        assert!(gui.seen("Paddle 모델 세부 설정").is_some() && gui.seen(detect).is_some());
+        let choice = gui.seen("모델 버전 (보통 main 유지)").is_some();
+        assert_eq!(choice, id == PADDLE_MODEL);
+        if !next.is_empty() {
+            gui.press(model_label(id));
+            gui.press(next);
+        }
+    }
 }

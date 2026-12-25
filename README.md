@@ -12,7 +12,7 @@
 - 영상에서 OCR 영역 드래그 지정, 이동 및 크기 조절
 - 자주 쓰는 자막 영역을 이름 붙여 저장하고 다음 영상에 자동 적용
 - 전체 영역 하나 또는 왼쪽·오른쪽 두 영역의 독립 OCR 및 시간 계산
-- PaddleOCR-VL 1.6 / Manga OCR CPT / Hayai OCR v2.7 모델 선택, 상주 Python 워커 재사용
+- PaddleOCR-VL 1.6·1.8 만화용 / Manga OCR CPT / Hayai OCR v2.7 모델 선택, 상주 Python 워커 재사용
 - NVIDIA CUDA 확인, 실제 추론 장치 표시, CPU fallback 및 작업 취소
 - 1 / 2 / 3 / 5FPS 샘플링, PTS 기반 프레임 처리, 모델별 OCR 캐시
 - 원본 컬러, 2배 확대, 회색조, 대비 및 선명도 전처리
@@ -45,7 +45,7 @@ cd japanese-subtitle-ocr
 
 다음 명령은 프로젝트 루트에서 실행합니다. 설치 후 새 PowerShell에서 `cargo --version`, `python --version`, `ffmpeg -version`, `ffprobe -version`을 확인하세요.
 
-## PaddleOCR-VL 1.6 · Hayai OCR v2.7 설치
+## PaddleOCR-VL 1.6·1.8 만화용 · Hayai OCR v2.7 설치
 
 Paddle·Hayai용 `.venv-vl`과 Manga OCR용 `.venv`는 Transformers 버전이 달라 분리합니다. 필요한 모델의 환경만 설치해도 됩니다.
 
@@ -59,7 +59,9 @@ python -m venv .venv-vl
 
 위 CUDA 12.8 wheel은 검증에 사용한 조합입니다. 다른 버전이나 드라이버 환경은 [PyTorch 공식 설치 안내](https://pytorch.org/get-started/locally/) 및 [이전 버전 안내](https://pytorch.org/get-started/previous-versions/)에서 확인하세요. 이 wheel 사용에 CUDA Toolkit 별도 설치는 필요하지 않습니다.
 
-**Hayai OCR v2.7**은 Paddle과 같은 `.venv-vl`을 쓰므로 따로 설치할 것이 없습니다. 처음 준비할 때 가중치 약 630MB를 내려받습니다. 만화 글자로 학습하고 평가한 모델이라 방송 자막의 정확도는 직접 비교해야 합니다. 두 줄 자막은 줄을 나누지 않고 이어서 읽습니다. 글자가 없는 장면에서도 글을 지어내므로, 부호만 있거나 가타카나 한 글자이거나 한국어인 결과는 버립니다. 글자만 잘라 낸 그림으로 학습했으므로 영역이 넓으면 **글자 영역 자동 검출 후 인식**을 켜고 비교하세요. 모델 저장소에 든 Python 코드를 실행하는 방식이라, 내용을 확인한 커밋(`worker/backends.py`의 `HAYAI_REVISION`)으로 고정했습니다. 버전을 바꿀 때는 그 커밋의 `*.py`를 먼저 확인하세요.
+**PaddleOCR-VL 1.8 만화용**은 1.8을 일본 만화의 세로쓰기, 손글씨, 효과음으로 더 학습시킨 모델입니다. 설치와 설정은 1.6과 같고, 처음 준비할 때 약 1.6GB를 내려받습니다. 두 줄 자막의 줄바꿈을 살리며, 한자 옆의 후리가나는 빼고 본문만 남깁니다. 실제 자막 캡처로 만든 99장에서는 93장을 정확히 읽었고, 같은 자료에서 Hayai는 98장이었습니다. 한 저장소에 여러 판이 있어 시험한 판(`v1.2`)과 커밋으로 고정했습니다(`worker/backends.py`의 `PINNED`). 1.8 원본은 문서용이라 만화 글자 시험에서 점수가 크게 낮아 넣지 않았습니다.
+
+**Hayai OCR v2.7**은 Paddle과 같은 `.venv-vl`을 쓰므로 따로 설치할 것이 없습니다. 처음 준비할 때 가중치 약 630MB를 내려받습니다. 만화 글자로 학습하고 평가한 모델이라 방송 자막의 정확도는 직접 비교해야 합니다. 두 줄 자막은 줄을 나누지 않고 이어서 읽습니다. 글자가 없는 장면에서도 글을 지어내므로, 부호만 있거나 가타카나 한 글자이거나 한국어인 결과는 버립니다. 글자만 잘라 낸 그림으로 학습했으므로 영역이 넓으면 **글자 영역 자동 검출 후 인식**을 켜고 비교하세요. 모델 저장소에 든 Python 코드를 실행하는 방식이라, 내용을 확인한 커밋(`worker/backends.py`의 `PINNED`)으로 고정했습니다. 버전을 바꿀 때는 그 커밋의 `*.py`를 먼저 확인하세요.
 
 ```powershell
 .\.venv-vl\Scripts\python.exe -c "import torch; print('PyTorch:', torch.__version__); print('CUDA build:', torch.version.cuda); print('CUDA available:', torch.cuda.is_available()); print('GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
@@ -96,7 +98,7 @@ cargo build --release
 
 1. 영상을 열고 재생바로 자막이 보이는 장면을 찾습니다.
 2. 일시정지한 뒤 글자가 잘리지 않도록 영역을 드래그합니다. 영역 안쪽은 이동, 우측 하단 손잡이는 크기 조절입니다. 표시 크기를 바꿔도 실제 영상 좌표는 유지됩니다.
-3. 오른쪽에서 모델을 선택합니다. 새 설정의 기본 모델은 CPT이므로 **PaddleOCR-VL 1.6**이나 **Hayai OCR v2.7**을 사용하려면 직접 선택하세요.
+3. 오른쪽에서 모델을 선택합니다. 새 설정의 기본 모델은 CPT이므로 **PaddleOCR-VL 1.6**, **PaddleOCR-VL 1.8 만화용**이나 **Hayai OCR v2.7**을 사용하려면 직접 선택하세요.
 4. **모델 준비 / GPU 확인** 후 **현재 영역 시험 인식**으로 같은 장면에서 결과를 비교합니다.
 5. **영상 전체 자막 추출**을 실행합니다. 프레임 준비 중에는 OCR 진행률이 0%일 수 있으며 작업 상태를 확인하세요. GUI는 백그라운드 처리 중에도 응답합니다.
 6. 결과의 문구·시간을 직접 편집하고, 재생하면서 추출 자막을 확인합니다. **해당 장면**은 해당 시작 시각으로 이동합니다.
@@ -233,7 +235,7 @@ cargo run --example batch_smoke
 
 Rust는 GUI·영상·크롭·전처리·캐시·집계·저장을 담당하고, Python은 모델 로딩·추론만 수행합니다. 한 상주 Python 프로세스와 JSON Lines stdin/stdout IPC를 사용합니다. stdout은 구조화된 응답, stderr는 로그 전용입니다.
 
-지원 모델은 `muscgab/manga-ocr-base-CPT`, `PaddlePaddle/PaddleOCR-VL-1.6`, `JustANormalTinkerer/hayai-ocr-v2.7-supernova`입니다. 모델 선택과 Python 실행 경로는 GUI에서 지정할 수 있습니다. 모델·장치·버전·추론 설정이 바뀌면 다음 요청에서 워커를 다시 준비합니다.
+지원 모델은 `muscgab/manga-ocr-base-CPT`, `PaddlePaddle/PaddleOCR-VL-1.6`, `sorryhyun/paddleocr-vl-1.8-manga-ft`, `JustANormalTinkerer/hayai-ocr-v2.7-supernova`입니다. 모델 선택과 Python 실행 경로는 GUI에서 지정할 수 있습니다. 모델·장치·버전·추론 설정이 바뀌면 다음 요청에서 워커를 다시 준비합니다.
 
 새 모델은 `worker/backends.py`의 어댑터와 등록 정보를 추가하고 워커의 Capability/Recognition 계약 및 모델 선택 정보를 연결합니다. 입력 형태·GPU 지원·동시 추론 수·회색조·여러 줄 지원 여부를 반환합니다. 영상 처리·영역별 집계·ASS/SRT 저장은 공통 인터페이스를 재사용합니다. CPT-flex, PP-OCRv6, Qwen3-VL은 미구현이며 지원 모델처럼 표시하지 않습니다.
 
