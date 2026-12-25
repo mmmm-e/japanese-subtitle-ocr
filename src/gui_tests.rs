@@ -14,11 +14,13 @@ struct Gui {
 }
 impl Gui {
     fn new() -> Self {
-        let app = Studio::build(
+        let mut app = Studio::build(
             Settings::default(),
             Presets::default(),
             theme::Palette::load(),
         );
+        // The sample videos beep.
+        app.volume = 0.;
         let mut gui = Self {
             ctx: egui::Context::default(),
             app,
