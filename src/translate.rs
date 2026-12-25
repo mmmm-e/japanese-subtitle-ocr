@@ -2,7 +2,7 @@
 //! Times, lanes and positions never leave the app, so they cannot be damaged.
 use crate::{
     color::{spans, Accent},
-    temporal, Segment,
+    temporal, without_failures, Segment,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -107,16 +107,20 @@ fn unmark(line: &str, accents: usize) -> (String, Vec<(usize, std::ops::Range<us
 pub fn plain(line: &str, row: &Segment) -> String {
     unmark(line, row.accents.len()).0
 }
+/// Whether there is anything to translate.
+fn has_text(row: &Segment) -> bool {
+    !encode(&without_failures(&row.text)).is_empty()
+}
 /// One line per subtitle in table order. Rows without text are left out. Marks keep the
 /// colours of emphasised words with their translation.
 pub fn export_text(rows: &[Segment], with_numbers: bool, with_marks: bool) -> String {
     rows.iter()
         .enumerate()
+        .filter(|(_, row)| has_text(row))
         .map(|(i, row)| match with_marks {
             true => (i + 1, encode(&mark(row))),
             false => (i + 1, encode(&row.text)),
         })
-        .filter(|(_, line)| !line.is_empty())
         .map(|(n, line)| {
             if with_numbers {
                 format!("[{n}] {line}")
@@ -130,9 +134,7 @@ pub fn export_text(rows: &[Segment], with_numbers: bool, with_marks: bool) -> St
 /// Pairs pasted lines with row indexes. Numbered lines may cover only some rows; plain
 /// lines must match one to one, since a missing line would silently shift all the others.
 pub fn map_text(rows: &[Segment], pasted: &str) -> Result<Vec<(usize, String)>> {
-    let targets: Vec<usize> = (0..rows.len())
-        .filter(|&i| !encode(&rows[i].text).is_empty())
-        .collect();
+    let targets: Vec<usize> = (0..rows.len()).filter(|&i| has_text(&rows[i])).collect();
     let lines: Vec<&str> = pasted
         .lines()
         .map(str::trim)

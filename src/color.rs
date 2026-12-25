@@ -6,7 +6,7 @@
 use crate::{
     check,
     doubt::{self, Lettering},
-    Segment,
+    has_failed, Segment,
 };
 use anyhow::Result;
 use image::RgbImage;
@@ -1260,6 +1260,11 @@ pub fn examine(
             }
         }
         unify(rows);
+    }
+    // The mark of a failure is not what the picture shows.
+    for row in rows.iter_mut().filter(|r| has_failed(&r.text)) {
+        row.doubt = None;
+        row.accents.clear();
     }
     Ok(judged)
 }

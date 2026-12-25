@@ -524,6 +524,11 @@ fn text_read_into_scenery_is_doubted_and_subtitles_are_not() -> anyhow::Result<(
     assert!(!serde_json::to_string(&rows[0])?.contains("doubt"));
     let merged = temporal::merge_selected_segments(&rows, &[7, 8])?;
     assert_eq!((merged.len(), merged[7].doubt), (11, None));
+    // Nothing was read there, so nothing is compared with the picture.
+    let mut failed = rows.clone();
+    failed[9].text = FAILED_TEXT.into();
+    assert!(examine(&mut failed, images, true, true, &c)?);
+    assert!(failed[9].doubt.is_none() && failed[10].doubt.is_some());
     // Letters without an outline raise no false alarm, whatever surrounds them.
     let bare = |r: &Segment| vec![picture(&letters, WHITE, &[], r.start as u32)];
     assert!(!examine(&mut rows, bare, false, true, &c)?);

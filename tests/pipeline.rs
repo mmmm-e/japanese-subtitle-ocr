@@ -179,10 +179,7 @@ impl OcrBackend for Scripted {
         "scripted-v1".into()
     }
     fn recognize(&mut self, _: &Path, _: &AtomicBool) -> anyhow::Result<Recognition> {
-        let text = self
-            .0
-            .remove(0)
-            .ok_or_else(|| Unreadable(TOKEN_LIMIT_ERROR.into()))?;
+        let text = self.0.remove(0).unwrap_or(FAILED_TEXT);
         if text == "crash" {
             anyhow::bail!("CUDA out of memory");
         }
@@ -210,7 +207,7 @@ fn clip(path: &Path, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
-fn one_unreadable_frame_is_skipped_and_reported() -> anyhow::Result<()> {
+fn one_unreadable_frame_is_marked_and_reported() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("video.mkv");
     clip(&path, &["-c:v", "ffv1"])?;
@@ -240,7 +237,7 @@ fn one_unreadable_frame_is_skipped_and_reported() -> anyhow::Result<()> {
     assert!(run(vec![None, None, None]).is_err());
     let result = run(vec![Some("一"), None, Some("三")])?;
     let texts: Vec<_> = result.segments.iter().map(|r| r.text.as_str()).collect();
-    assert_eq!(texts, ["一", "三"]);
+    assert_eq!(texts, ["一", FAILED_TEXT, "三"]);
     assert_eq!(result.segments[0].end, frames[1].time);
     assert_eq!(
         result.skipped,
@@ -250,7 +247,7 @@ fn one_unreadable_frame_is_skipped_and_reported() -> anyhow::Result<()> {
         }]
     );
     assert!(skipped_notice(&result.skipped).contains("00:00:00,500"));
-    // The skipped frame was not cached, so another run retries it and only it.
+    // It was not cached, so another run retries it and only it.
     let retried = run(vec![Some("二")])?;
     assert_eq!(retried.segments.len(), 3);
     assert!(retried.skipped.is_empty());
@@ -335,8 +332,8 @@ fn one_unreadable_region_does_not_discard_the_other() -> anyhow::Result<()> {
         &RegionTrack::split(),
         vec![None, None, Some("右"), Some("右"), Some("右")],
     )?;
-    assert_eq!(result.segments.len(), 1);
-    assert_eq!(result.segments[0].lane, SubtitleLane::Right);
+    let read = result.segments.iter().filter(|r| r.text == "右");
+    assert!(read.map(|r| r.lane).eq([SubtitleLane::Right]));
     assert_eq!(result.skipped.len(), 2);
     assert!(result.skipped.iter().all(|f| f.lane == SubtitleLane::Left));
     Ok(())
@@ -744,5 +741,46 @@ fn a_slip_in_the_settings_is_reported_and_kept() -> anyhow::Result<()> {
     std::fs::create_dir(&path)?;
     assert!(Settings::load(&path).is_err() && mine.save(&path).is_err());
     assert!(path.is_dir());
+    Ok(())
+}
+
+#[test]
+fn the_mark_of_a_failure_stays_out_of_subtitle_files() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let row = |start: f64, text: &str| -> Segment {
+        serde_json::from_value(serde_json::json!({
+            "start": start, "end": start + 1., "text": text, "model": "m", "revision": "r",
+            "review": true, "frame": "", "crop": "", "elapsed_ms": 1., "confidence": null,
+            "observations": 1
+        }))
+        .unwrap()
+    };
+    let partly = format!("今日は\n{FAILED_TEXT}\n楽しい");
+    let rows = [row(0., "一"), row(1., FAILED_TEXT), row(2., &partly)];
+    let saved = |format: &str| {
+        let path = dir.path().join(format!("a.{format}"));
+        export(&path, &rows)?;
+        anyhow::Ok(std::fs::read_to_string(path)?)
+    };
+    for format in ["srt", "txt", "ass"] {
+        assert!(!saved(format)?.contains("실패"), "{format}");
+    }
+    assert_eq!(saved("txt")?, "一\n今日は\n楽しい");
+    assert_eq!(saved("srt")?.matches("-->").count(), 2);
+    // It is no translation, so the font stays the one for Japanese.
+    assert!(saved("ass")?.contains("Yu Gothic"));
+    saved("json")?;
+    assert_eq!(
+        load_results(&dir.path().join("a.json"))?[1].text,
+        FAILED_TEXT
+    );
+    // Nor is there anything to translate.
+    let copied = translate::export_text(&rows, true, false);
+    assert_eq!(
+        copied,
+        format!("[1] 一\n[3] 今日は\\N{FAILED_TEXT}\\N楽しい")
+    );
+    let mapped = translate::map_text(&rows, "하나\n오늘은 즐겁다")?;
+    assert_eq!(mapped[1], (2, "오늘은 즐겁다".into()));
     Ok(())
 }

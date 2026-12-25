@@ -5,6 +5,7 @@
 | 구성요소 | 출처 / 라이선스 확인 |
 | --- | --- |
 | PaddleOCR-VL 1.6 모델 | [공식 모델 카드](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) — Apache-2.0 표기 |
+| PP-OCRv6 manga 검출 모델 | [모델 카드](https://huggingface.co/Kellenok/PP-OCRv6_manga) — Apache-2.0 표기 |
 | Manga OCR CPT 모델 | [공식 모델 저장소](https://huggingface.co/muscgab/manga-ocr-base-CPT)의 모델 카드 및 라이선스 확인 |
 | manga-ocr | [공식 저장소](https://github.com/kha-white/manga-ocr)의 라이선스 확인 |
 | 한글 폰트 17개(나눔 글꼴, 검은고딕, 도현, 주아 등 `assets/fonts`) | [Google Fonts 저장소](https://github.com/google/fonts) — SIL Open Font License 1.1. `assets/fonts`에 폰트와 저작권·라이선스 전문을 함께 포함하며 실행 파일에도 들어갑니다 |

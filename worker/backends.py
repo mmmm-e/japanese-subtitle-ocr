@@ -1,8 +1,16 @@
 """Model adapters. Heavy dependencies are imported only for the chosen backend."""
+import hashlib
+import re
 from pathlib import Path
 
 MANGA = "muscgab/manga-ocr-base-CPT"
 PADDLE_VL = "PaddlePaddle/PaddleOCR-VL-1.6"
+# Optional local fine-tune of MANGA for outlined vertical subtitles; never downloaded.
+SUBTITLE_WEIGHTS = Path(__file__).resolve().parent.parent / "models" / "manga-ocr-cpt-subtitle"
+
+
+class TokenLimitError(RuntimeError):
+    """Generation hit max_new_tokens, usually a repetition loop on a cluttered crop."""
 
 
 def vl_options(request):
@@ -15,7 +23,16 @@ def vl_options(request):
     return pixels, tokens
 
 
+def subtitle_text(decoded):
+    """The tokenizer spells ellipses and punctuation in ASCII; restore subtitle forms."""
+    text = "".join(decoded.split())
+    text = re.sub(r"\.{2,}", lambda dots: "…" * max(1, round(len(dots[0]) / 3)), text)
+    return text.translate(str.maketrans("!?()~", "！？（）〜"))
+
+
 class MangaBackend:
+    needs_detection = False
+
     def __init__(self, local, device, request):
         from manga_ocr import MangaOcr
         self.ocr = MangaOcr(local, force_cpu=device == "cpu")
@@ -26,7 +43,42 @@ class MangaBackend:
         return self.ocr(image)
 
 
+class SubtitleBackend(MangaBackend):
+    """Reads detected blocks: the fine-tune for vertical text, the original for horizontal text."""
+    needs_detection = True
+    max_tokens = 160
+
+    def __init__(self, local, device, request):
+        super().__init__(local, device, request)
+        from transformers import VisionEncoderDecoderModel
+        self.vertical = VisionEncoderDecoderModel.from_pretrained(SUBTITLE_WEIGHTS).to(self.model.device).eval()
+        with open(SUBTITLE_WEIGHTS / "model.safetensors", "rb") as weights:
+            digest = hashlib.file_digest(weights, "sha256").hexdigest()
+        self.inference = {"adapter": "manga-subtitle-v1", "internal_grayscale": True,
+                          "vertical_weights": digest[:16]}
+
+    def recognize(self, image):
+        # The original invents text on empty crops; the fine-tune learned to stay silent there.
+        if not any(map(str.isalpha, self.recognize_vertical(image))):
+            return ""
+        return self.generate(self.model, image)
+
+    def recognize_vertical(self, image):
+        return self.generate(self.vertical, image)
+
+    def generate(self, model, image):
+        # Resize first: the processor misreads the channel axis of crops only a few pixels wide.
+        square = image.convert("L").resize((224, 224), 2).convert("RGB")
+        pixels = self.ocr.processor(square, return_tensors="pt").pixel_values.to(model.device)
+        tokens = model.generate(pixels, max_new_tokens=self.max_tokens, num_beams=1, do_sample=False)[0].tolist()
+        if model.config.eos_token_id not in tokens[1:]:
+            raise TokenLimitError("OCR reached token limit; result withheld to avoid truncated subtitles.")
+        return subtitle_text(self.ocr.tokenizer.decode(tokens, skip_special_tokens=True))
+
+
 class PaddleVLBackend:
+    needs_detection = False
+
     def __init__(self, local, device, request):
         import torch
         from transformers import AutoProcessor, AutoModelForImageTextToText
@@ -60,13 +112,14 @@ class PaddleVLBackend:
         eos = self.model.generation_config.eos_token_id
         eos = eos if isinstance(eos, list) else [eos]
         if len(generated) >= self.max_tokens and int(generated[-1]) not in eos:
-            raise RuntimeError("OCR reached token limit; result withheld to avoid truncated subtitles. Increase max_new_tokens or crop a smaller region.")
+            raise TokenLimitError("OCR reached token limit; result withheld to avoid truncated subtitles. Increase max_new_tokens or crop a smaller region.")
         return self.processor.decode(generated, skip_special_tokens=True).strip()
 
 
 def load_backend(model_id, local, device, request):
     if model_id == MANGA:
-        return MangaBackend(local, device, request)
+        tuned = (SUBTITLE_WEIGHTS / "model.safetensors").is_file()
+        return (SubtitleBackend if tuned else MangaBackend)(local, device, request)
     if model_id == PADDLE_VL:
         return PaddleVLBackend(local, device, request)
     raise ValueError(f"Unsupported OCR model: {model_id}")

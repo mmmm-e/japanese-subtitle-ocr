@@ -94,6 +94,16 @@ fn model_runtime_and_cache_identity_are_isolated() -> anyhow::Result<()> {
     assert_ne!(w.identity(), manga_id);
     let paddle_id = w.identity();
     drop(w);
+    // The choice of letters changes what is read. Off, it leaves stored results alone.
+    let json = serde_json::to_string(&paddle)?;
+    assert!(!json.contains("detect_text") && !json.contains("outlined_only"));
+    let [mut detecting, mut outlined] = [paddle.clone(), paddle.clone()];
+    detecting.detect_text = true;
+    outlined.outlined_only = true;
+    for other in [detecting, outlined] {
+        assert_ne!(other.worker_signature(), paddle.worker_signature());
+        assert_ne!(Worker::start(&other, &c)?.identity(), paddle_id);
+    }
     let changed = Settings {
         vl_max_pixels: 501760,
         ..paddle
@@ -113,19 +123,9 @@ fn windows_utf8_bom_settings_preserve_selected_model() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
-fn token_limit_is_the_only_error_marked_unreadable() -> anyhow::Result<()> {
-    // The worker reports it as text, so the wording is a contract between the two sides.
-    assert!(include_str!("../worker/backends.py").contains(TOKEN_LIMIT_ERROR));
-    let tmp = tempfile::tempdir()?;
-    let c = AtomicBool::new(false);
-    let mut worker = Worker::start(&settings(), &c)?;
-    for (name, unreadable) in [("token_limit", true), ("error", false)] {
-        let p = tmp.path().join(format!("{name}.png"));
-        std::fs::write(&p, b"fixture")?;
-        let e = worker.recognize(&p, &c).unwrap_err();
-        assert_eq!(e.is::<Unreadable>(), unreadable, "{e}");
-    }
-    Ok(())
+fn the_mark_of_a_failure_is_the_same_on_both_sides() {
+    let worker = include_str!("../worker/detector.py");
+    assert!(worker.contains(&format!("FAILED_TEXT = \"{FAILED_TEXT}\"")));
 }
 #[test]
 fn only_a_failed_worker_has_to_be_loaded_again() -> anyhow::Result<()> {
@@ -133,7 +133,6 @@ fn only_a_failed_worker_has_to_be_loaded_again() -> anyhow::Result<()> {
     let c = AtomicBool::new(false);
     for (name, usable) in [
         ("fine", true),
-        ("token_limit", true),
         ("error", false),
         ("bad_id", false),
         ("exit", false),

@@ -110,6 +110,12 @@ pub struct Settings {
     pub vl_python: String,
     pub vl_max_pixels: u32,
     pub vl_max_tokens: u32,
+    /// Paddle only. Omitted while off so existing OCR cache keys stay valid.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub detect_text: bool,
+    /// White text with a colored outline only. Omitted while off, like `detect_text`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outlined_only: bool,
     pub python: String,
     pub worker: String,
     pub ffmpeg: String,
@@ -189,7 +195,7 @@ impl Settings {
         serde_json::to_string(&s).expect("settings serialization")
     }
     pub fn worker_signature(&self) -> String {
-        serde_json::json!({"model":self.model,"python":self.python_executable(),"worker":self.worker,"device":self.device,"revision":self.revision,"pixels":self.vl_max_pixels,"tokens":self.vl_max_tokens}).to_string()
+        serde_json::json!({"model":self.model,"python":self.python_executable(),"worker":self.worker,"device":self.device,"revision":self.revision,"pixels":self.vl_max_pixels,"tokens":self.vl_max_tokens,"detect":self.detect_text,"outlined":self.outlined_only}).to_string()
     }
 }
 impl Default for Settings {
@@ -199,6 +205,8 @@ impl Default for Settings {
             vl_python: ".venv-vl/Scripts/python.exe".into(),
             vl_max_pixels: 1003520,
             vl_max_tokens: 512,
+            detect_text: false,
+            outlined_only: false,
             python: if Path::new(".venv/Scripts/python.exe").exists() {
                 ".venv/Scripts/python.exe".into()
             } else {
@@ -552,10 +560,20 @@ pub struct Capabilities {
     pub internal_grayscale: bool,
     pub multiline_reliable: bool,
 }
-/// Start of the worker's message when generation hit its limit (worker/backends.py).
-pub const TOKEN_LIMIT_ERROR: &str = "OCR reached token limit";
-/// The model could not finish this one image. Extraction skips the frame and reports it;
-/// every other error still stops the run.
+/// Stands for text the model could not finish reading, alone or as a line among others
+/// (worker/detector.py). It is there to be corrected and never gets into a subtitle file.
+pub const FAILED_TEXT: &str = "[인식 실패]";
+fn failed_line(line: &str) -> bool {
+    line.trim() == FAILED_TEXT
+}
+pub fn has_failed(text: &str) -> bool {
+    text.lines().any(failed_line)
+}
+pub fn without_failures(text: &str) -> String {
+    let lines: Vec<_> = text.lines().filter(|l| !failed_line(l)).collect();
+    lines.join("\n").trim().into()
+}
+/// Nothing in the whole video could be read; every other error stops a batch.
 #[derive(Debug)]
 pub struct Unreadable(pub String);
 impl std::fmt::Display for Unreadable {
@@ -627,7 +645,7 @@ impl Worker {
             info: serde_json::Value::Null,
         };
         w.info = w.rpc(
-            serde_json::json!({"op":"init","model":s.model,"revision":s.revision,"device":s.device,"max_pixels":s.vl_max_pixels,"max_new_tokens":s.vl_max_tokens}),
+            serde_json::json!({"op":"init","model":s.model,"revision":s.revision,"device":s.device,"max_pixels":s.vl_max_pixels,"max_new_tokens":s.vl_max_tokens,"detect":s.detect_text && s.model == PADDLE_MODEL,"outlined_only":s.outlined_only}),
             c,
             1800,
         )?;
@@ -677,12 +695,6 @@ impl Worker {
                         _ => bail!("OCR response ID mismatch"),
                     }
                     if v["ok"] != true {
-                        if let Some(e) = v["error"].as_str() {
-                            if e.contains(TOKEN_LIMIT_ERROR) {
-                                self.usable = true;
-                                return Err(Unreadable(e.into()).into());
-                            }
-                        }
                         bail!("OCR: {}", v["error"]);
                     }
                     self.usable = true;
@@ -714,7 +726,8 @@ impl OcrBackend for Worker {
         Ok(serde_json::from_value(self.rpc(
             serde_json::json!({"op":"ocr","image":fs::canonicalize(image)?}),
             c,
-            120,
+            // A repetition loop plus its block-by-block retry takes ~40s per generation.
+            600,
         )?)?)
     }
     fn usable(&self) -> bool {
@@ -878,7 +891,7 @@ pub fn aggregate(
         doubt: None,
     });
 }
-/// A frame left without a subtitle because the model could not finish reading it.
+/// A frame the model could not finish reading. Its row says so.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkippedFrame {
     pub lane: SubtitleLane,
@@ -908,14 +921,15 @@ pub fn skipped_notice(skipped: &[SkippedFrame]) -> String {
         times.push(format!("외 {}장", skipped.len() - SHOWN));
     }
     format!(
-        "출력 길이 상한에 걸린 {}장은 자막 없이 건너뛰었습니다. 확인할 시각: {}. 출력 상한을 올리거나 영역을 줄이면 다시 읽을 수 있습니다.",
+        "출력 길이 상한에 걸린 {}장은 다 읽지 못했습니다. 확인할 시각: {}. 표와 JSON에는 ‘{FAILED_TEXT}’로 남고 ASS·SRT·TXT에는 들어가지 않습니다. 출력 상한을 올리거나 영역을 줄이면 다시 읽을 수 있습니다.",
         skipped.len(),
         times.join(" / ")
     )
 }
 /// An empty subtitle file would look like a success although nothing could be read.
 fn ensure_readable(result: Extraction) -> Result<Extraction> {
-    if result.segments.is_empty() && !result.skipped.is_empty() {
+    let mut texts = result.segments.iter().map(|r| without_failures(&r.text));
+    if !result.skipped.is_empty() && texts.all(|t| t.is_empty()) {
         let notice = skipped_notice(&result.skipped);
         return Err(Unreadable(format!("읽어 낸 자막이 없습니다. {notice}")).into());
     }
@@ -966,40 +980,40 @@ fn extract_region(
         };
         let cache = cached(s.ocr_cache_settings());
         let old_cache = cached(s.old_ocr_cache_settings());
-        let r = if s.fast && previous.as_ref().is_some_and(|(h, _)| h == &hash) {
-            Some(previous.as_ref().unwrap().1.clone())
-        } else if let Some(r) = read_cache(&cache) {
-            Some(r)
-        } else if let Some(r) = read_cache::<Recognition>(&old_cache) {
-            write_atomic(&cache, &serde_json::to_vec(&r)?)?;
-            Some(r)
+        // A failure is tried again: the text detector may have been installed since.
+        let read = |path: &Path| read_cache(path).filter(|r: &Recognition| !has_failed(&r.text));
+        let same = previous
+            .take()
+            .filter(|(h, r)| *h == hash && (s.fast || has_failed(&r.text)));
+        let r = if let Some((_, r)) = same {
+            r
+        } else if let Some(r) = read(&cache) {
+            r
         } else {
-            match ocr.recognize(&crop, c) {
-                Ok(r) => {
-                    check(c)?;
-                    write_atomic(&cache, &serde_json::to_vec(&r)?)?;
-                    Some(r)
-                }
-                Err(e) if e.is::<Unreadable>() => {
-                    skipped.push(SkippedFrame {
-                        lane: SubtitleLane::Single,
-                        time: frame.time,
-                    });
-                    None
-                }
-                Err(e) => return Err(e),
+            let r = match read(&old_cache) {
+                Some(r) => r,
+                None => ocr.recognize(&crop, c)?,
+            };
+            check(c)?;
+            if !has_failed(&r.text) {
+                write_atomic(&cache, &serde_json::to_vec(&r)?)?;
             }
+            r
         };
-        previous = r.clone().map(|r| (hash, r));
+        if has_failed(&r.text) {
+            skipped.push(SkippedFrame {
+                lane: SubtitleLane::Single,
+                time: frame.time,
+            });
+        }
+        previous = Some((hash, r.clone()));
         // Some files claim to be shorter than the time of their last picture.
         let end = match frames.get(i + 1) {
             Some(next) => next.time,
             None if v.duration > frame.time => v.duration,
             None => frame.time + 1. / s.fps as f64,
         };
-        if let Some(r) = r {
-            aggregate(&mut segments, r, frame.time, end, frame.path.clone(), crop);
-        }
+        aggregate(&mut segments, r, frame.time, end, frame.path.clone(), crop);
         if i + 1 < frames.len() {
             progress((i + 1) as f32 / frames.len() as f32, &segments);
         }
@@ -1191,14 +1205,19 @@ pub fn export_with(
     validate_segments(segments)?;
     let mut segments = segments.to_vec();
     sort_segments(&mut segments);
+    let format = path.extension().unwrap_or_default();
+    let format = format.to_string_lossy().to_lowercase();
+    if format != "json" {
+        segments.retain_mut(|row| {
+            let failed = has_failed(&row.text);
+            if failed {
+                row.text = without_failures(&row.text);
+            }
+            !failed || !row.text.is_empty()
+        });
+    }
     let segments = &segments[..];
-    let content = match path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase()
-        .as_str()
-    {
+    let content = match format.as_str() {
         "ass" => ass::render_with(segments, font, look)?,
         "json" => serde_json::to_string_pretty(segments)?,
         "txt" => segments

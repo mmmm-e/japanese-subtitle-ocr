@@ -80,6 +80,13 @@ pub static FONTS: [Font; 18] = [
 fn korean(c: char) -> bool {
     matches!(c, '가'..='힣' | 'ㄱ'..='ㆎ' | '\u{1100}'..='\u{11ff}')
 }
+/// What a subtitle file will hold. The mark of a failure is Korean, but no translation.
+fn letters(rows: &[Segment]) -> impl Iterator<Item = char> + '_ {
+    rows.iter().flat_map(|r| {
+        let lines = r.text.lines().filter(|l| !crate::failed_line(l));
+        lines.flat_map(str::chars)
+    })
+}
 /// The room of a line, above and below the letters, that players fit into the font size.
 fn line(face: &Face) -> Option<f32> {
     let os2 = face.tables().os2?;
@@ -110,7 +117,7 @@ impl Font {
     /// The first characters of the subtitles that are drawn with another font.
     pub fn missing(&self, rows: &[Segment], most: usize) -> Vec<char> {
         let mut found = BTreeSet::new();
-        for c in rows.iter().flat_map(|r| r.text.chars()) {
+        for c in letters(rows) {
             if !self.has(c) && found.insert(c) && found.len() == most {
                 break;
             }
@@ -322,7 +329,7 @@ impl Look {
     }
     pub fn font(&self, own: &[&'static Font], rows: &[Segment]) -> &'static Font {
         self.chosen(own).unwrap_or_else(|| {
-            let translated = rows.iter().any(|r| r.text.chars().any(korean));
+            let translated = letters(rows).any(korean);
             &FONTS[if translated { 0 } else { FONTS.len() - 1 }]
         })
     }

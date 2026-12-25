@@ -1,6 +1,6 @@
 use crate::{
-    check, delete_frames, export, extract_tracks, key, probe, sample, skipped_notice, OcrBackend,
-    RegionTrack, Settings, SkippedFrame,
+    check, delete_frames, export, extract_tracks, key, probe, sample, skipped_notice,
+    without_failures, OcrBackend, RegionTrack, Settings, SkippedFrame,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -506,7 +506,11 @@ pub fn run(
             }
             Ok(if saved {
                 Outcome::Saved {
-                    segments: extraction.segments.len(),
+                    segments: extraction
+                        .segments
+                        .iter()
+                        .filter(|r| !without_failures(&r.text).is_empty())
+                        .count(),
                     seconds: start.elapsed().as_secs_f64(),
                     skipped: extraction.skipped,
                     doubts: extraction
