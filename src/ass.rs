@@ -1,6 +1,6 @@
 use crate::{
     color::{spans, usual_width, TextColors},
-    font::Look,
+    font::{Font, Look},
     validate_segments, Segment, SubtitleLane,
 };
 use anyhow::Result;
@@ -84,11 +84,12 @@ impl Borders {
     }
 }
 pub fn render(rows: &[Segment]) -> Result<String> {
-    render_with(rows, &Look::default())
+    let look = Look::default();
+    render_with(rows, look.font(&[], rows), &look)
 }
-pub fn render_with(rows: &[Segment], look: &Look) -> Result<String> {
+pub fn render_with(rows: &[Segment], font: &Font, look: &Look) -> Result<String> {
     validate_segments(rows)?;
-    let (font, size) = (look.font(rows), look.size());
+    let size = look.size();
     let bold = if font.bold { -1 } else { 0 };
     let outline = |width| (font.outline(width, size) * 10.).round().max(5.) / 10.;
     let usual = outline(OUTLINE);

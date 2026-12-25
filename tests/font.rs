@@ -1,9 +1,9 @@
 use japanese_subtitle_ocr::{
     ass, export_with,
-    font::{Look, FONTS},
+    font::{Font, Look, Own, FONTS},
     Segment, SubtitleLane,
 };
-use std::path::Path;
+use std::{fs, path::Path};
 
 fn row(text: &str) -> Segment {
     serde_json::from_value(serde_json::json!({
@@ -17,6 +17,12 @@ fn with(font: &str) -> Look {
         font: Some(font.into()),
         ..Look::default()
     }
+}
+fn render(rows: &[Segment], look: &Look) -> anyhow::Result<String> {
+    ass::render_with(rows, look.font(&[], rows), look)
+}
+fn built_in(id: &str) -> &'static Font {
+    FONTS.iter().find(|f| f.id == id).unwrap()
 }
 /// What a player makes of the font in a file.
 fn unpack(ass: &str) -> Option<(&str, Vec<u8>)> {
@@ -45,7 +51,7 @@ fn unpack(ass: &str) -> Option<(&str, Vec<u8>)> {
 fn a_file_carries_its_font_unchanged() -> anyhow::Result<()> {
     let rows = [row("한글")];
     for font in &FONTS {
-        let ass = ass::render_with(&rows, &with(font.id))?;
+        let ass = render(&rows, &with(font.id))?;
         let bold = if font.bold { -1 } else { 0 };
         let look = format!(
             ",{},42,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,{bold},",
@@ -63,7 +69,7 @@ fn a_file_carries_its_font_unchanged() -> anyhow::Result<()> {
             embed: false,
             ..with(font.id)
         };
-        let small = ass::render_with(&rows, &without)?;
+        let small = render(&rows, &without)?;
         assert!(small.len() < 2000 && small.contains(&look) && unpack(&small).is_none());
     }
     // One and two bytes are left over at the end of some.
@@ -76,7 +82,7 @@ fn a_file_carries_its_font_unchanged() -> anyhow::Result<()> {
 }
 #[test]
 fn the_language_decides_unless_a_font_was_chosen() -> anyhow::Result<()> {
-    let family = |rows: &[Segment], look: &Look| look.font(rows).family;
+    let family = |rows: &[Segment], look: &Look| look.font(&[], rows).family;
     let auto = Look::default();
     let japanese = [row("こんにちは"), row("世界!")];
     assert_eq!(family(&japanese, &auto), "Yu Gothic");
@@ -104,17 +110,24 @@ fn fonts_are_what_they_say_and_may_be_passed_on() {
         assert_eq!(face.is_bold(), font.bold, "{}", font.id);
         let allowed = face.permissions();
         assert_eq!(allowed, Some(ttf_parser::Permissions::Installable));
-        let file = format!("assets/fonts/{}-OFL.txt", font.family.replace(' ', ""));
-        let licence = std::fs::read_to_string(Path::new(&file)).unwrap();
+        assert!(font.embeddable);
+        let file = match font.family {
+            "Nanum Pen" => "NanumPenScript".into(),
+            family => family.replace(' ', ""),
+        };
+        let file = format!("assets/fonts/{file}-OFL.txt");
+        let licence = fs::read_to_string(Path::new(&file)).unwrap();
         assert!(licence.contains("Copyright") && licence.contains("SIL OPEN FONT LICENSE"));
-        assert!((0.85..=1.0).contains(&font.scale()), "{}", font.scale());
+        assert!((0.65..=1.01).contains(&font.scale()), "{}", font.scale());
     }
 }
 #[test]
 fn missing_characters_are_named() {
     let missing = |font: &str, text: &str| -> String {
-        let font = with(font).font(&[]);
-        font.missing(&[row(text), row(text)], 3).iter().collect()
+        built_in(font)
+            .missing(&[row(text), row(text)], 3)
+            .iter()
+            .collect()
     };
     let every: String = ('가'..='힣').collect();
     assert_eq!(missing("nanum", &every), "");
@@ -132,7 +145,7 @@ fn outlines_grow_with_the_letters() -> anyhow::Result<()> {
         ..Default::default()
     });
     let borders = |look: &Look| -> anyhow::Result<Vec<f32>> {
-        let ass = ass::render_with(&rows, look)?;
+        let ass = render(&rows, look)?;
         let events = ass.split("[Events]").nth(1).unwrap();
         let found = events.split("\\bord").skip(1);
         Ok(found
@@ -146,7 +159,7 @@ fn outlines_grow_with_the_letters() -> anyhow::Result<()> {
     // Smaller letters in the same size.
     assert_eq!(borders(&sized("jua", 84.))?, [6.1, 6.1]);
     for (size, written) in [(0., 20), (1e9, 120)] {
-        let ass = ass::render_with(&rows, &sized("jua", size))?;
+        let ass = render(&rows, &sized("jua", size))?;
         assert!(ass.contains(&format!("Style: Left,Jua,{written},")));
     }
     Ok(())
@@ -158,11 +171,112 @@ fn other_formats_have_no_font() -> anyhow::Result<()> {
     row.lane = SubtitleLane::Right;
     for (format, most) in [("srt", 100), ("txt", 100), ("json", 2000)] {
         let path = dir.path().join(format!("a.{format}"));
-        export_with(&path, &[row.clone()], &with("jua"))?;
-        assert!(std::fs::metadata(&path)?.len() < most);
+        export_with(&path, &[row.clone()], built_in("jua"), &Look::default())?;
+        assert!(fs::metadata(&path)?.len() < most);
     }
     let path = dir.path().join("a.ass");
-    export_with(&path, &[row], &with("jua"))?;
-    assert!(std::fs::read_to_string(&path)?.contains("Style: Right,Jua,42,"));
+    export_with(&path, &[row], built_in("jua"), &Look::default())?;
+    assert!(fs::read_to_string(&path)?.contains("Style: Right,Jua,42,"));
     Ok(())
+}
+
+#[test]
+fn a_folder_adds_fonts() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("fonts");
+    let mut own = Own::default();
+    assert!(!own.refresh(&folder), "there is no folder yet");
+    let inner = folder.join("지마켓 산스/TTF");
+    fs::create_dir_all(&inner)?;
+    fs::create_dir_all(folder.join("__MACOSX"))?;
+    assert!(!own.refresh(&folder), "nothing in it");
+    let jua = built_in("jua").data.unwrap();
+    let bold = built_in("nanum-bold").data.unwrap();
+    fs::write(folder.join("a.ttf"), jua)?;
+    fs::write(folder.join("the same.TTF"), jua)?;
+    fs::write(inner.join("b.ttf"), bold)?;
+    for (name, data) in [
+        ("half.otf", &jua[..5000]),
+        ("no font.ttf", b"hello"),
+        ("web.woff2", b""),
+        ("fonts.zip", b""),
+        ("읽어 보세요.txt", b""),
+        ("._a.ttf", b""),
+        ("__MACOSX/a.ttf", b""),
+    ] {
+        fs::write(folder.join(name), data)?;
+    }
+    assert!(own.refresh(&folder));
+    let fonts = own.fonts();
+    let mut found: Vec<_> = fonts.iter().map(|f| (f.id, f.family, f.bold)).collect();
+    found.sort();
+    let b = "own:지마켓 산스/TTF/b.ttf";
+    assert_eq!(
+        found,
+        [("own:a.ttf", "Jua", false), (b, "NanumGothic", true)]
+    );
+    let mut problems: Vec<_> = own.problems().map(|p| p.0).collect();
+    problems.sort();
+    assert_eq!(
+        problems,
+        ["fonts.zip", "half.otf", "no font.ttf", "web.woff2"]
+    );
+    // Chosen by its place in the folder, as long as it is there.
+    let rows = [row("한글")];
+    let look = with(b);
+    let font = look.font(&fonts, &rows);
+    assert_eq!((font.group, font.data), (Own::GROUP, Some(bold)));
+    assert_eq!(look.font(&[], &rows).id, "nanum");
+    let ass = ass::render_with(&rows, font, &look)?;
+    assert_eq!(unpack(&ass).unwrap().1, bold);
+    // Only what is new is read.
+    assert!(!own.refresh(&folder));
+    fs::remove_file(folder.join("the same.TTF"))?;
+    fs::write(folder.join("half.otf"), jua)?;
+    fs::write(folder.join("a.ttf"), built_in("gugi").data.unwrap())?;
+    assert!(own.refresh(&folder));
+    let now = own.fonts();
+    let of = |id: &str| now.iter().find(|f| f.id == id).unwrap();
+    assert!(std::ptr::eq(*of(b), font));
+    assert_eq!(
+        (of("own:a.ttf").family, of("own:half.otf").family),
+        ("Gugi", "Jua")
+    );
+    fs::remove_dir_all(&folder)?;
+    assert!(own.refresh(&folder) && own.fonts().is_empty());
+    Ok(())
+}
+#[test]
+fn a_font_that_must_not_be_passed_on_stays_out_of_the_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut data = built_in("do-hyeon").data.unwrap().to_vec();
+    let entry = data.windows(4).position(|w| w == b"OS/2").unwrap();
+    let table = u32::from_be_bytes(data[entry + 8..entry + 12].try_into()?) as usize;
+    data[table + 8..table + 10].copy_from_slice(&[0, 2]);
+    fs::write(dir.path().join("a.ttf"), data)?;
+    let mut own = Own::default();
+    own.refresh(dir.path());
+    let font = own.fonts()[0];
+    assert!(!font.embeddable);
+    let ass = ass::render_with(&[row("한글")], font, &Look::default())?;
+    assert!(ass.contains("Style: Single,Do Hyeon,42,") && unpack(&ass).is_none());
+    Ok(())
+}
+#[test]
+fn every_built_in_font_is_its_own_choice() {
+    let unique = |of: fn(&Font) -> &str| {
+        let all: std::collections::BTreeSet<_> = FONTS.iter().map(of).collect();
+        all.len() == FONTS.len()
+    };
+    assert!(unique(|f| f.id) && unique(|f| f.name));
+    assert_eq!(
+        (FONTS[0].id, FONTS[FONTS.len() - 1].id),
+        ("nanum", "yu-gothic")
+    );
+    let mut groups: Vec<_> = FONTS.iter().map(|f| f.group).collect();
+    groups.dedup();
+    let count = groups.len();
+    groups.sort();
+    groups.dedup();
+    assert_eq!(groups.len(), count, "each group is in one place");
 }

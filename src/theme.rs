@@ -261,6 +261,8 @@ impl Palette {
             style.spacing.button_padding = egui::vec2(10., 4.);
             style.spacing.interact_size.y = 24.;
             style.spacing.window_margin = Margin::same(12);
+            // Long lists would end at 400 otherwise.
+            style.spacing.default_area_size.y = 640.;
         });
     }
     /// Background, accent and the three signal colours at a glance.

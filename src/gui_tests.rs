@@ -10,6 +10,7 @@ struct Gui {
     shapes: Vec<egui::epaint::ClippedShape>,
     now: f64,
     size: egui::Vec2,
+    focused: bool,
 }
 impl Gui {
     fn new() -> Self {
@@ -24,10 +25,9 @@ impl Gui {
             shapes: vec![],
             now: 0.,
             size: vec2(1440., 920.),
+            focused: true,
         };
-        let mut fonts = egui::FontDefinitions::default();
-        add_subtitle_fonts(&mut fonts);
-        gui.ctx.set_fonts(fonts);
+        gui.app.use_fonts(&gui.ctx);
         gui.rest(2);
         gui
     }
@@ -37,6 +37,7 @@ impl Gui {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.now),
             events,
+            focused: self.focused,
             ..Default::default()
         };
         let app = &mut self.app;
@@ -750,7 +751,7 @@ fn the_chosen_font_is_seen_and_saved() {
     assert!(gui.seen("ASS 폰트").is_none(), "SRT has no font");
     gui.app.export_format = 3;
     gui.rest(2);
-    gui.find("자동 · Yu Gothic · 일본어");
+    gui.find("자동 · Yu Gothic");
     let (family, size) = shown_with(&gui, "こんにちは");
     assert_eq!(family, egui::FontFamily::Proportional);
     gui.app.rows[0].text = "안녕…".into();
@@ -777,12 +778,54 @@ fn the_chosen_font_is_seen_and_saved() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.ass");
     let app = &mut gui.app;
-    app.submit(Job::Export(
-        path.clone(),
-        app.rows.clone(),
-        app.look.clone(),
-    ));
+    let (font, look) = (app.font(), app.look.clone());
+    app.submit(Job::Export(path.clone(), app.rows.clone(), font, look));
     gui.wait("save", |a| !a.busy);
     let ass = std::fs::read_to_string(path).unwrap();
     assert!(ass.contains("Style: Single,Black Han Sans,84,") && ass.contains("[Fonts]"));
+}
+#[test]
+fn a_font_put_into_the_folder_is_there_on_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gui = Gui::new();
+    gui.open(OTHER);
+    gui.app.rows = rows(&["안녕"]);
+    gui.app.export_format = 3;
+    gui.app.font_folder = dir.path().into();
+    // Chosen the last time.
+    gui.app.look.font = Some("own:새 폰트.ttf".into());
+    gui.rest(2);
+    gui.find("고른 폰트 파일이 없어 자동을 씁니다.");
+    let nanum = egui::FontFamily::Name("nanum".into());
+    assert_eq!(shown_with(&gui, "안녕").0, nanum);
+    let data = font::FONTS.iter().find(|f| f.id == "jua").unwrap().data;
+    gui.focused = false;
+    gui.rest(1);
+    std::fs::write(dir.path().join("새 폰트.ttf"), data.unwrap()).unwrap();
+    std::fs::write(dir.path().join("a.zip"), "").unwrap();
+    gui.rest(2);
+    assert_eq!(
+        shown_with(&gui, "안녕").0,
+        nanum,
+        "not looked for all the time"
+    );
+    gui.focused = true;
+    gui.rest(2);
+    let own = egui::FontFamily::Name("own:새 폰트.ttf".into());
+    assert_eq!(shown_with(&gui, "안녕").0, own);
+    assert!(gui.seen("고른 폰트 파일이 없어 자동을 씁니다.").is_none());
+    gui.find("읽지 않은 파일 1개");
+    // The list has it above the others.
+    let name = gui.app.own_fonts[0].name;
+    gui.press(name);
+    gui.rest(1);
+    let height = |group: &str| gui.find(group).y;
+    assert!(height("내 폰트") < height("고딕") && height("고딕") < height("굵은 제목"));
+    gui.key(Key::Escape, Modifiers::NONE);
+    gui.focused = false;
+    gui.rest(1);
+    std::fs::remove_file(dir.path().join("새 폰트.ttf")).unwrap();
+    gui.focused = true;
+    gui.rest(2);
+    assert_eq!(shown_with(&gui, "안녕").0, nanum);
 }

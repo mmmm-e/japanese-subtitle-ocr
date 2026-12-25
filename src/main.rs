@@ -7,7 +7,7 @@ mod table;
 mod theme;
 mod translate_ui;
 use japanese_subtitle_ocr::color::{self, TextColors};
-use japanese_subtitle_ocr::font::{self, Look};
+use japanese_subtitle_ocr::font::{self, Font, Look};
 use japanese_subtitle_ocr::guide::{self, Topic};
 use japanese_subtitle_ocr::history::{self, History};
 use japanese_subtitle_ocr::playback::{PlaybackEvent, Player};
@@ -25,6 +25,8 @@ use std::{
 };
 
 const SETTINGS: &str = "settings.json";
+/// Fonts of the user, for subtitles.
+const FONT_FOLDER: &str = "fonts";
 enum Job {
     /// The program is closing.
     Quit,
@@ -36,7 +38,7 @@ enum Job {
     Init(Settings),
     Test(Video, f64, Region, Settings),
     Run(Video, Vec<RegionTrack>, Settings),
-    Export(PathBuf, Vec<Segment>, Look),
+    Export(PathBuf, Vec<Segment>, &'static Font, Look),
     Import(PathBuf),
     SaveSettings(Settings),
     Merge(Vec<Segment>),
@@ -167,8 +169,8 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                         "결과를 불러왔습니다. 재생하면 추출 자막을 함께 확인할 수 있습니다.".into(),
                     ))?;
                 }
-                Job::Export(path, rows, look) => {
-                    export_with(&path, &rows, &look)?;
+                Job::Export(path, rows, font, look) => {
+                    export_with(&path, &rows, font, &look)?;
                     tx.send(Event::Info(format!("저장했습니다: {}", path.display())))?;
                 }
                 other => {
@@ -492,16 +494,16 @@ fn color_cell(
     });
     result
 }
-fn family(font: &font::Font) -> egui::FontFamily {
+fn family(font: &Font) -> egui::FontFamily {
     match font.data {
         Some(_) => egui::FontFamily::Name(font.id.into()),
         None => egui::FontFamily::Proportional,
     }
 }
 /// The fonts for subtitles, each followed by the usual ones for what it does not have.
-fn add_subtitle_fonts(fonts: &mut egui::FontDefinitions) {
+fn add_subtitle_fonts(fonts: &mut egui::FontDefinitions, own: &[&'static Font]) {
     let usual = fonts.families[&egui::FontFamily::Proportional].clone();
-    for font in &font::FONTS {
+    for font in font::FONTS.iter().chain(own.iter().copied()) {
         let Some(data) = font.data else { continue };
         let mut data = egui::FontData::from_static(data);
         data.tweak.scale = font.scale();
@@ -559,6 +561,12 @@ struct Studio {
     keep_looks: bool,
     /// Changed, but not kept yet.
     looks_changed: bool,
+    font_folder: PathBuf,
+    own_files: font::Own,
+    own_fonts: Vec<&'static Font>,
+    /// Those of the app itself.
+    usual_fonts: egui::FontDefinitions,
+    focused: bool,
     theme: &'static theme::Palette,
     translate: translate_ui::TranslateUi,
 }
@@ -586,8 +594,6 @@ impl Studio {
                     .push(path.into());
             }
         }
-        add_subtitle_fonts(&mut fonts);
-        cc.egui_ctx.set_fonts(fonts);
         let (settings, settings_error) = match Settings::load(SETTINGS.as_ref()) {
             Ok(settings) => (settings, None),
             Err(e) => (
@@ -602,6 +608,10 @@ impl Studio {
         let mut app = Self::build(settings, presets, theme);
         app.look = theme::load_look();
         app.keep_looks = true;
+        app.usual_fonts = fonts;
+        app.font_folder = FONT_FOLDER.into();
+        app.read_fonts();
+        app.use_fonts(&cc.egui_ctx);
         app.diagnostic = std::env::args().any(|a| a == "--diagnostic").then_some(0);
         let errors: Vec<_> = [settings_error, preset_error]
             .into_iter()
@@ -704,6 +714,11 @@ impl Studio {
             look: Look::default(),
             keep_looks: false,
             looks_changed: false,
+            font_folder: PathBuf::new(),
+            own_files: Default::default(),
+            own_fonts: vec![],
+            usual_fonts: Default::default(),
+            focused: true,
             theme,
             translate: Default::default(),
             diagnostic: None,
@@ -1246,6 +1261,7 @@ impl Studio {
     fn save_results(&mut self) {
         let tx = self.tx.clone();
         let rows = self.rows.clone();
+        let font = self.font();
         let look = self.look.clone();
         let ext = ["srt", "txt", "json", "ass"][self.export_format];
         self.busy = true;
@@ -1257,7 +1273,7 @@ impl Studio {
                 .set_file_name(format!("subtitles.{ext}"))
                 .save_file()
             {
-                Job::Export(p, rows, look)
+                Job::Export(p, rows, font, look)
             } else {
                 Job::Noop
             };
@@ -1429,21 +1445,31 @@ impl Studio {
     /// Font and size of an ASS file.
     fn look_ui(&mut self, ui: &mut egui::Ui) {
         let before = self.look.clone();
-        let font = self.look.font(&self.rows);
+        let font = self.font();
+        let chosen = self.look.chosen(&self.own_fonts);
         let mut settled = true;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("ASS 폰트");
             let automatic = "자동 · 한글이 있으면 나눔고딕";
             egui::ComboBox::from_id_salt("subtitle-font")
-                .selected_text(match self.look.chosen() {
+                .selected_text(match chosen {
                     Some(font) => font.name.into(),
                     None => format!("자동 · {}", font.name),
                 })
                 .width(190.)
+                .height(600.)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.look.font, None, automatic);
-                    for font in &font::FONTS {
-                        let name = egui::RichText::new(font.name).family(family(font)).size(16.);
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    ui.spacing_mut().button_padding.y = 1.;
+                    let mut group = "";
+                    for font in self.own_fonts.iter().copied().chain(&font::FONTS) {
+                        if font.group != group {
+                            group = font.group;
+                            ui.add_space(4.);
+                            ui.small(group);
+                        }
+                        let name = egui::RichText::new(font.name).family(family(font)).size(13. / font.letter());
                         ui.selectable_value(&mut self.look.font, Some(font.id.into()), name);
                     }
                 })
@@ -1461,11 +1487,32 @@ impl Studio {
             settled = !size.dragged();
             let megabytes = font.data.map_or(0., |d| d.len() as f32 * 4. / 3e6);
             ui.add_enabled(
-                font.data.is_some(),
+                font.embeddable,
                 egui::Checkbox::new(&mut self.look.embed, "폰트를 파일에 담기"),
             )
             .on_hover_text(format!("폰트가 없는 PC에서도 같은 모양으로 나옵니다. 대신 파일이 약 {megabytes:.1}MB 커집니다."))
-            .on_disabled_hover_text("Yu Gothic은 Windows에 들어 있는 폰트라 파일에 담지 않습니다.");
+            .on_disabled_hover_text(match font.data {
+                None => "Yu Gothic은 Windows에 들어 있는 폰트라 파일에 담지 않습니다.",
+                Some(_) => "만든 곳에서 다른 파일에 담지 못하게 표시한 폰트입니다. 재생할 PC에 폰트를 설치하세요.",
+            });
+            if ui
+                .button("내 폰트 폴더")
+                .on_hover_text("직접 받은 TTF나 OTF 폰트를 이 폴더에 넣고 앱으로 돌아오면 목록 위쪽 ‘내 폰트’에 나옵니다. 압축 파일은 풀어서 넣으세요.")
+                .clicked()
+            {
+                if let Err(e) = self.open_font_folder() {
+                    self.status = format!("폰트 폴더를 열지 못했습니다: {e}");
+                }
+            }
+            if self.look.font.is_some() && chosen.is_none() {
+                ui.colored_label(ui.visuals().warn_fg_color, "고른 폰트 파일이 없어 자동을 씁니다.");
+            }
+            let problems: Vec<_> = self.own_files.problems().collect();
+            if !problems.is_empty() {
+                let lines = problems.iter().map(|(name, why)| format!("{name}: {why}"));
+                ui.weak(format!("읽지 않은 파일 {}개", problems.len()))
+                    .on_hover_text(lines.collect::<Vec<_>>().join("\n"));
+            }
             let missing = font.missing(&self.rows, 9);
             if !missing.is_empty() {
                 let more = if missing.len() > 8 { " …" } else { "" };
@@ -1605,6 +1652,48 @@ impl eframe::App for Studio {
 }
 impl Studio {
     fn draw(&mut self, ctx: &egui::Context) {
+        self.pages(ctx);
+        // Files are put into the folder while another window is in front. New fonts are there
+        // from the next frame on, so this must be the last thing in this one.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused && self.read_fonts() {
+            self.use_fonts(ctx);
+            ctx.request_repaint();
+        }
+        self.focused = focused;
+    }
+    /// Whether there are other fonts in the folder than before.
+    fn read_fonts(&mut self) -> bool {
+        let changed =
+            !self.font_folder.as_os_str().is_empty() && self.own_files.refresh(&self.font_folder);
+        if changed {
+            self.own_fonts = self.own_files.fonts();
+        }
+        changed
+    }
+    fn use_fonts(&self, ctx: &egui::Context) {
+        let mut fonts = self.usual_fonts.clone();
+        add_subtitle_fonts(&mut fonts, &self.own_fonts);
+        ctx.set_fonts(fonts);
+    }
+    /// The font of the subtitles as they are now.
+    fn font(&self) -> &'static Font {
+        self.look.font(&self.own_fonts, &self.rows)
+    }
+    fn open_font_folder(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.font_folder)?;
+        let program = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let folder = std::env::current_dir()?.join(&self.font_folder);
+        std::process::Command::new(program).arg(folder).spawn()?;
+        Ok(())
+    }
+    fn pages(&mut self, ctx: &egui::Context) {
         if self.batch.active && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.batch.request_close();
@@ -1893,7 +1982,7 @@ impl Studio {
                     );
                     if self.show_subtitles {
                         let borders=ass::Borders::new(&self.rows);
-                        let font=self.look.font(&self.rows);
+                        let font=self.font();
                         for lane in [SubtitleLane::Single,SubtitleLane::Left,SubtitleLane::Right] {
                             let bounds=match lane {
                                 SubtitleLane::Single=>rect,
@@ -2146,7 +2235,12 @@ mod tests {
         for job in [
             Job::Import("missing.json".into()),
             Job::Open("missing.mp4".into(), good.clone()),
-            Job::Export("missing-folder/out.srt".into(), vec![], Look::default()),
+            Job::Export(
+                "missing-folder/out.srt".into(),
+                vec![],
+                &font::FONTS[0],
+                Look::default(),
+            ),
         ] {
             let (_, device, failed) = run(&tx, &rx, job);
             assert!(failed);
