@@ -2,9 +2,34 @@
 //! colour for a role the field is NONE and a shade is derived from its background.
 //! Text is nudged lighter or darker only when the published pair is too faint to read.
 use super::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextStyle};
+use japanese_subtitle_ocr::font::Look;
+use serde_json::Value;
+use std::path::Path;
 
 const FILE: &str = "ui.json";
 const NONE: u32 = u32::MAX;
+fn all_stored(file: &Path) -> serde_json::Map<String, Value> {
+    let all = std::fs::read(file).ok();
+    all.and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+fn stored(file: &Path, key: &str) -> Option<Value> {
+    all_stored(file).remove(key)
+}
+/// Kept apart from settings.json: looks must not touch OCR settings or cache keys.
+fn store(file: &Path, key: &str, value: Value) -> std::io::Result<()> {
+    let mut all = all_stored(file);
+    all.insert(key.into(), value);
+    std::fs::write(file, Value::Object(all).to_string())
+}
+pub fn load_look() -> Look {
+    let look = stored(FILE.as_ref(), "subtitles");
+    look.and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+pub fn save_look(look: &Look) -> std::io::Result<()> {
+    store(FILE.as_ref(), "subtitles", serde_json::to_value(look)?)
+}
 /// WCAG AA for normal text.
 const READABLE: f32 = 4.5;
 
@@ -123,15 +148,12 @@ fn readable(color: Color32, on: &[Color32]) -> Color32 {
 
 impl Palette {
     pub fn load() -> &'static Self {
-        std::fs::read(FILE)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| THEMES.iter().find(|t| v["theme"] == t.id))
-            .unwrap_or(&THEMES[0])
+        let id = stored(FILE.as_ref(), "theme");
+        let theme = id.and_then(|id| THEMES.iter().find(|t| id == t.id));
+        theme.unwrap_or(&THEMES[0])
     }
-    /// Kept apart from settings.json: colours must not touch OCR settings or cache keys.
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::write(FILE, serde_json::json!({ "theme": self.id }).to_string())
+        store(FILE.as_ref(), "theme", self.id.into())
     }
     fn bg(&self) -> Color32 {
         rgb(self.bg)
@@ -280,6 +302,23 @@ pub fn card<R>(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_theme_and_the_subtitle_font_leave_each_other_alone() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("ui.json");
+        assert_eq!(stored(&file, "theme"), None);
+        store(&file, "theme", "a".into())?;
+        store(&file, "subtitles", serde_json::to_value(Look::default())?)?;
+        store(&file, "theme", "b".into())?;
+        assert_eq!(stored(&file, "theme"), Some("b".into()));
+        let look = stored(&file, "subtitles").unwrap();
+        assert_eq!(serde_json::from_value::<Look>(look)?, Look::default());
+        std::fs::write(&file, "{broken")?;
+        assert_eq!(stored(&file, "theme"), None);
+        store(&file, "theme", "c".into())?;
+        assert_eq!(stored(&file, "theme"), Some("c".into()));
+        Ok(())
+    }
     #[test]
     fn themes_are_distinct_and_every_text_pair_is_readable() {
         assert_eq!(THEMES.len(), 21, "기본 + 20");

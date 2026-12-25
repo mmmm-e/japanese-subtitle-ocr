@@ -7,6 +7,7 @@ mod table;
 mod theme;
 mod translate_ui;
 use japanese_subtitle_ocr::color::{self, TextColors};
+use japanese_subtitle_ocr::font::{self, Look};
 use japanese_subtitle_ocr::guide::{self, Topic};
 use japanese_subtitle_ocr::history::{self, History};
 use japanese_subtitle_ocr::playback::{PlaybackEvent, Player};
@@ -35,7 +36,7 @@ enum Job {
     Init(Settings),
     Test(Video, f64, Region, Settings),
     Run(Video, Vec<RegionTrack>, Settings),
-    Export(PathBuf, Vec<Segment>),
+    Export(PathBuf, Vec<Segment>, Look),
     Import(PathBuf),
     SaveSettings(Settings),
     Merge(Vec<Segment>),
@@ -166,8 +167,8 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                         "결과를 불러왔습니다. 재생하면 추출 자막을 함께 확인할 수 있습니다.".into(),
                     ))?;
                 }
-                Job::Export(path, rows) => {
-                    export(&path, &rows)?;
+                Job::Export(path, rows, look) => {
+                    export_with(&path, &rows, &look)?;
                     tx.send(Event::Info(format!("저장했습니다: {}", path.display())))?;
                 }
                 other => {
@@ -426,7 +427,7 @@ fn overlay_text(
     rows: &[Segment],
     time: f64,
     lane: SubtitleLane,
-    size: f32,
+    font: &egui::FontId,
     borders: &ass::Borders,
     border: Option<f32>,
 ) -> egui::text::LayoutJob {
@@ -442,7 +443,7 @@ fn overlay_text(
             };
             let hidden = border.is_some_and(|b| b != borders.of(row, accent));
             egui::TextFormat {
-                font_id: egui::FontId::proportional(size),
+                font_id: font.clone(),
                 color: if hidden {
                     egui::Color32::TRANSPARENT
                 } else {
@@ -491,6 +492,24 @@ fn color_cell(
     });
     result
 }
+fn family(font: &font::Font) -> egui::FontFamily {
+    match font.data {
+        Some(_) => egui::FontFamily::Name(font.id.into()),
+        None => egui::FontFamily::Proportional,
+    }
+}
+/// The fonts for subtitles, each followed by the usual ones for what it does not have.
+fn add_subtitle_fonts(fonts: &mut egui::FontDefinitions) {
+    let usual = fonts.families[&egui::FontFamily::Proportional].clone();
+    for font in &font::FONTS {
+        let Some(data) = font.data else { continue };
+        let mut data = egui::FontData::from_static(data);
+        data.tweak.scale = font.scale();
+        fonts.font_data.insert(font.id.into(), data.into());
+        let all = std::iter::once(font.id.into()).chain(usual.iter().cloned());
+        fonts.families.insert(family(font), all.collect());
+    }
+}
 struct Studio {
     service: thread::JoinHandle<()>,
     settings: Settings,
@@ -535,6 +554,11 @@ struct Studio {
     /// Rows of the last colour change, to tell a new change from a continued one.
     recolored: Vec<usize>,
     table: table::Table,
+    look: Look,
+    /// Whether looks are kept for the next start.
+    keep_looks: bool,
+    /// Changed, but not kept yet.
+    looks_changed: bool,
     theme: &'static theme::Palette,
     translate: translate_ui::TranslateUi,
 }
@@ -562,6 +586,7 @@ impl Studio {
                     .push(path.into());
             }
         }
+        add_subtitle_fonts(&mut fonts);
         cc.egui_ctx.set_fonts(fonts);
         let (settings, settings_error) = match Settings::load(SETTINGS.as_ref()) {
             Ok(settings) => (settings, None),
@@ -575,6 +600,8 @@ impl Studio {
             Err(e) => (Presets::default(), Some(e)),
         };
         let mut app = Self::build(settings, presets, theme);
+        app.look = theme::load_look();
+        app.keep_looks = true;
         app.diagnostic = std::env::args().any(|a| a == "--diagnostic").then_some(0);
         let errors: Vec<_> = [settings_error, preset_error]
             .into_iter()
@@ -674,6 +701,9 @@ impl Studio {
             pending_undo: None,
             recolored: Vec::new(),
             table: Default::default(),
+            look: Look::default(),
+            keep_looks: false,
+            looks_changed: false,
             theme,
             translate: Default::default(),
             diagnostic: None,
@@ -1216,6 +1246,7 @@ impl Studio {
     fn save_results(&mut self) {
         let tx = self.tx.clone();
         let rows = self.rows.clone();
+        let look = self.look.clone();
         let ext = ["srt", "txt", "json", "ass"][self.export_format];
         self.busy = true;
         self.cancel.store(false, Ordering::Relaxed);
@@ -1226,7 +1257,7 @@ impl Studio {
                 .set_file_name(format!("subtitles.{ext}"))
                 .save_file()
             {
-                Job::Export(p, rows)
+                Job::Export(p, rows, look)
             } else {
                 Job::Noop
             };
@@ -1395,9 +1426,77 @@ impl Studio {
             }
         });
     }
+    /// Font and size of an ASS file.
+    fn look_ui(&mut self, ui: &mut egui::Ui) {
+        let before = self.look.clone();
+        let font = self.look.font(&self.rows);
+        let mut settled = true;
+        ui.horizontal(|ui| {
+            ui.label("ASS 폰트");
+            let automatic = "자동 · 한글이 있으면 나눔고딕";
+            egui::ComboBox::from_id_salt("subtitle-font")
+                .selected_text(match self.look.chosen() {
+                    Some(font) => font.name.into(),
+                    None => format!("자동 · {}", font.name),
+                })
+                .width(190.)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.look.font, None, automatic);
+                    for font in &font::FONTS {
+                        let name = egui::RichText::new(font.name).family(family(font)).size(16.);
+                        ui.selectable_value(&mut self.look.font, Some(font.id.into()), name);
+                    }
+                })
+                .response
+                .on_hover_text("ASS로 저장할 때 쓰는 폰트입니다. 영상 위 미리보기에도 같은 폰트로 나옵니다.");
+            ui.label("크기");
+            let size = ui
+                .add(
+                    egui::DragValue::new(&mut self.look.size)
+                        .range(Look::SIZES)
+                        .speed(0.3)
+                        .fixed_decimals(0),
+                )
+                .on_hover_text("세로 1080 화면 기준의 글자 크기입니다. 기본은 42이며, 영상 크기에 맞춰 함께 커지고 작아집니다.");
+            settled = !size.dragged();
+            let megabytes = font.data.map_or(0., |d| d.len() as f32 * 4. / 3e6);
+            ui.add_enabled(
+                font.data.is_some(),
+                egui::Checkbox::new(&mut self.look.embed, "폰트를 파일에 담기"),
+            )
+            .on_hover_text(format!("폰트가 없는 PC에서도 같은 모양으로 나옵니다. 대신 파일이 약 {megabytes:.1}MB 커집니다."))
+            .on_disabled_hover_text("Yu Gothic은 Windows에 들어 있는 폰트라 파일에 담지 않습니다.");
+            let missing = font.missing(&self.rows, 9);
+            if !missing.is_empty() {
+                let more = if missing.len() > 8 { " …" } else { "" };
+                let list: Vec<_> = missing.iter().take(8).map(char::to_string).collect();
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("이 폰트에 없는 글자: {}{more}", list.join(" ")),
+                )
+                .on_hover_text("이 글자만 재생기가 고른 다른 폰트로 나옵니다. 모양을 맞추려면 나눔고딕을 쓰거나 글자를 바꾸세요.");
+            }
+        });
+        self.looks_changed |= self.look != before;
+        if self.looks_changed && settled {
+            self.looks_changed = false;
+            if let Err(e) = self.save_look() {
+                self.status = format!("폰트 선택을 저장하지 못해 이번 실행에만 적용합니다: {e}");
+            }
+        }
+    }
+    fn save_look(&self) -> std::io::Result<()> {
+        if self.keep_looks {
+            theme::save_look(&self.look)?;
+        }
+        Ok(())
+    }
     fn results_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.);
         self.results_toolbar(ui);
+        if self.export_format == 3 {
+            self.look_ui(ui);
+        }
         if self.rows.is_empty() {
             self.table.reset();
             ui.centered_and_justified(|ui| {
@@ -1794,6 +1893,7 @@ impl Studio {
                     );
                     if self.show_subtitles {
                         let borders=ass::Borders::new(&self.rows);
+                        let font=self.look.font(&self.rows);
                         for lane in [SubtitleLane::Single,SubtitleLane::Left,SubtitleLane::Right] {
                             let bounds=match lane {
                                 SubtitleLane::Single=>rect,
@@ -1801,9 +1901,10 @@ impl Studio {
                                 SubtitleLane::Right=>egui::Rect::from_min_max(egui::pos2(rect.center().x,rect.top()),rect.max),
                             };
                             // Drawn like the ASS file: centred lines and an outline of the same proportion.
-                            let size=(rect.width()/45.).clamp(12.,26.);
+                            let size=(rect.width()/45.).clamp(12.,26.)*self.look.size()/ass::FONT;
+                            let font_id=egui::FontId::new(size,family(font));
                             let layout=|border|{
-                                let mut job=overlay_text(&self.rows,self.time,lane,size,&borders,border);
+                                let mut job=overlay_text(&self.rows,self.time,lane,&font_id,&borders,border);
                                 job.wrap.max_width=(bounds.width()-24.).max(1.);
                                 job.halign=egui::Align::Center;
                                 ui.fonts(|fonts|fonts.layout_job(job))
@@ -1821,7 +1922,7 @@ impl Studio {
                                 let outline=layout(Some(width));
                                 // The inner ring closes the gap that thin strokes would leave.
                                 for step in 0..32 {
-                                    let reach=size*width/ass::FONT*if step%2==0{1.}else{0.5};
+                                    let reach=font.outline(width,size)*if step%2==0{1.}else{0.5};
                                     let around=egui::Vec2::angled(step as f32*std::f32::consts::TAU/32.)*reach;
                                     painter.galley(pos+around,outline.clone(),egui::Color32::BLACK);
                                 }
@@ -2045,7 +2146,7 @@ mod tests {
         for job in [
             Job::Import("missing.json".into()),
             Job::Open("missing.mp4".into(), good.clone()),
-            Job::Export("missing-folder/out.srt".into(), vec![]),
+            Job::Export("missing-folder/out.srt".into(), vec![], Look::default()),
         ] {
             let (_, device, failed) = run(&tx, &rx, job);
             assert!(failed);

@@ -25,6 +25,9 @@ impl Gui {
             now: 0.,
             size: vec2(1440., 920.),
         };
+        let mut fonts = egui::FontDefinitions::default();
+        add_subtitle_fonts(&mut fonts);
+        gui.ctx.set_fonts(fonts);
         gui.rest(2);
         gui
     }
@@ -726,4 +729,60 @@ fn an_unusual_outline_is_not_changed_by_being_shown() {
     gui.frame(vec![Input::Text("20".into())]);
     gui.key(Key::Enter, Modifiers::NONE);
     assert_eq!(now(&gui)[0], Some(200));
+}
+/// Font family and size of a subtitle over the video.
+fn shown_with(gui: &Gui, text: &str) -> (egui::FontFamily, f32) {
+    let found = gui.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == text => {
+            let font = &t.galley.job.sections[0].format.font_id;
+            (t.galley.job.halign == egui::Align::Center).then(|| (font.family.clone(), font.size))
+        }
+        _ => None,
+    });
+    found.unwrap_or_else(|| panic!("{text:?} is not over the video"))
+}
+#[test]
+fn the_chosen_font_is_seen_and_saved() {
+    let mut gui = Gui::new();
+    gui.open("fixtures/일본어 test.mp4");
+    gui.app.rows = rows(&["こんにちは"]);
+    gui.rest(2);
+    assert!(gui.seen("ASS 폰트").is_none(), "SRT has no font");
+    gui.app.export_format = 3;
+    gui.rest(2);
+    gui.find("자동 · Yu Gothic · 일본어");
+    let (family, size) = shown_with(&gui, "こんにちは");
+    assert_eq!(family, egui::FontFamily::Proportional);
+    gui.app.rows[0].text = "안녕…".into();
+    gui.rest(2);
+    let nanum = egui::FontFamily::Name("nanum".into());
+    assert_eq!(shown_with(&gui, "안녕…"), (nanum, size));
+    gui.press("자동 · 나눔고딕");
+    gui.press("검은고딕");
+    gui.rest(2);
+    gui.find("이 폰트에 없는 글자: …");
+    gui.press("42");
+    gui.frame(vec![Input::Text("84".into())]);
+    gui.key(Key::Enter, Modifiers::NONE);
+    gui.rest(2);
+    let black = egui::FontFamily::Name("black-han-sans".into());
+    assert_eq!(shown_with(&gui, "안녕…"), (black, size * 2.));
+    let look = Look {
+        font: Some("black-han-sans".into()),
+        size: 84.,
+        embed: true,
+    };
+    assert_eq!(gui.app.look, look);
+    assert!(!gui.app.looks_changed);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.ass");
+    let app = &mut gui.app;
+    app.submit(Job::Export(
+        path.clone(),
+        app.rows.clone(),
+        app.look.clone(),
+    ));
+    gui.wait("save", |a| !a.busy);
+    let ass = std::fs::read_to_string(path).unwrap();
+    assert!(ass.contains("Style: Single,Black Han Sans,84,") && ass.contains("[Fonts]"));
 }

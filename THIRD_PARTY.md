@@ -7,6 +7,7 @@
 | PaddleOCR-VL 1.6 모델 | [공식 모델 카드](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) — Apache-2.0 표기 |
 | Manga OCR CPT 모델 | [공식 모델 저장소](https://huggingface.co/muscgab/manga-ocr-base-CPT)의 모델 카드 및 라이선스 확인 |
 | manga-ocr | [공식 저장소](https://github.com/kha-white/manga-ocr)의 라이선스 확인 |
+| 나눔고딕, 검은고딕, 도현, 주아 폰트 | [Google Fonts 저장소](https://github.com/google/fonts) — SIL Open Font License 1.1. `assets/fonts`에 폰트와 저작권·라이선스 전문을 함께 포함하며 실행 파일에도 들어갑니다 |
 | FFmpeg / FFprobe | [공식 라이선스 안내](https://ffmpeg.org/legal.html). 별도 설치한 배포본의 구성과 조건 확인 |
 | Rust 의존성 | `Cargo.lock`의 버전 및 각 crate의 라이선스 확인 |
 | Python 의존성 | `worker/requirements*.txt`의 버전 및 각 패키지의 라이선스 확인 |

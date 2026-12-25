@@ -1,5 +1,6 @@
 use crate::{
     color::{spans, usual_width, TextColors},
+    font::Look,
     validate_segments, Segment, SubtitleLane,
 };
 use anyhow::Result;
@@ -40,13 +41,13 @@ fn tags(colors: TextColors) -> String {
     format!("\\1c{}\\3c{}", tag(colors.fill), tag(colors.outline))
 }
 /// The text with colour and outline changes around emphasised words.
-fn colored(row: &Segment, borders: &Borders) -> String {
+fn colored(row: &Segment, border_of: impl Fn(Option<usize>) -> f32) -> String {
     let usual = row.colors.unwrap_or_default();
-    let mut current = (usual, borders.of(row, None));
+    let mut current = (usual, border_of(None));
     let mut out = String::new();
     for (range, accent) in spans(&row.text, &row.accents) {
         let colors = accent.map_or(usual, |i| row.accents[i].colors);
-        let border = borders.of(row, accent);
+        let border = border_of(accent);
         let mut change = String::new();
         if (colors.fill, colors.outline) != (current.0.fill, current.0.outline) {
             change += &tags(colors);
@@ -62,12 +63,12 @@ fn colored(row: &Segment, borders: &Borders) -> String {
     }
     out
 }
-/// Font size and outline width of the styles, on a picture 1080 high.
+/// Usual font size and outline width of the styles, on a picture 1080 high.
 pub const FONT: f32 = 42.;
 const OUTLINE: f32 = 2.;
 /// Height of whole characters per font size. Fonts differ a little.
-const LETTER: f32 = 0.8;
-/// Outline widths of the subtitles in one file, in the units of the font size.
+pub(crate) const LETTER: f32 = 0.8;
+/// Outline widths of the subtitles in one file, in the units of the usual font size.
 pub struct Borders(Option<u16>);
 impl Borders {
     pub fn new(rows: &[Segment]) -> Self {
@@ -83,10 +84,20 @@ impl Borders {
     }
 }
 pub fn render(rows: &[Segment]) -> Result<String> {
+    render_with(rows, &Look::default())
+}
+pub fn render_with(rows: &[Segment], look: &Look) -> Result<String> {
     validate_segments(rows)?;
+    let (font, size) = (look.font(rows), look.size());
+    let bold = if font.bold { -1 } else { 0 };
+    let outline = |width| (font.outline(width, size) * 10.).round().max(5.) / 10.;
+    let usual = outline(OUTLINE);
     let mut result=String::from("[Script Info]\nTitle: Japanese Video Subtitle OCR Studio\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
     for (name, left, right) in [("Single", 60, 60), ("Left", 60, 1020), ("Right", 1020, 60)] {
-        writeln!(result,"Style: {name},Yu Gothic,{FONT},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,{OUTLINE},1,2,{left},{right},80,1")?;
+        writeln!(result,"Style: {name},{},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,{bold},0,0,0,100,100,0,0,1,{usual},1,2,{left},{right},80,1",font.family)?;
+    }
+    if look.embed {
+        result.extend(font.embedded());
     }
     result.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
     let borders = Borders::new(rows);
@@ -103,7 +114,7 @@ pub fn render(rows: &[Segment]) -> Result<String> {
         let colors = row.colors.map(tags).unwrap_or_default();
         // Without any colours the styles above say it all.
         let border = match borders.0 {
-            Some(_) => format!("\\bord{}", borders.of(row, None)),
+            Some(_) => format!("\\bord{}", outline(borders.of(row, None))),
             None => String::new(),
         };
         writeln!(
@@ -111,7 +122,7 @@ pub fn render(rows: &[Segment]) -> Result<String> {
             "Dialogue: 0,{},{},{style},,0,0,0,,{{\\an2\\pos({x},1000){colors}{border}}}{}",
             timestamp(start),
             timestamp(end),
-            colored(row, &borders)
+            colored(row, |accent| outline(borders.of(row, accent)))
         )?;
     }
     Ok(result)

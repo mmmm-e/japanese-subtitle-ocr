@@ -1179,6 +1179,9 @@ fn srt_text(text: &str) -> String {
 }
 /// Writes the rows in the order of their times, which edits in the table can change.
 pub fn export(path: &Path, segments: &[Segment]) -> Result<()> {
+    export_with(path, segments, &font::Look::default())
+}
+pub fn export_with(path: &Path, segments: &[Segment], look: &font::Look) -> Result<()> {
     validate_segments(segments)?;
     let mut segments = segments.to_vec();
     sort_segments(&mut segments);
@@ -1190,7 +1193,7 @@ pub fn export(path: &Path, segments: &[Segment]) -> Result<()> {
         .to_lowercase()
         .as_str()
     {
-        "ass" => ass::render(segments)?,
+        "ass" => ass::render_with(segments, look)?,
         "json" => serde_json::to_string_pretty(segments)?,
         "txt" => segments
             .iter()
@@ -1224,6 +1227,8 @@ pub mod guide;
 pub mod temporal;
 
 pub mod ass;
+
+pub mod font;
 
 pub mod batch;
 
