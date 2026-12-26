@@ -3,9 +3,17 @@
 /.cache/
 /rustup-init.exe
 /settings.json
+/settings.bak
+/ui.json
+/fonts/
+/regions.json
+/regions.bak
 /worker/__pycache__/
 /.venv-vl/
 /outputs/
+/.tools/
+/ffmpeg.exe
+/ffprobe.exe
 
 # Local environments, downloaded models, and private inputs
 /.venv-*/
@@ -27,6 +35,7 @@ Thumbs.db
 /VALIDATION.md
 /docs/ocr-diagnosis.md
 /docs/paddle-vl-validation.md
+/docs/분석보고서.md
 /docs/*.png
 !/docs/dual-regions-preview.png
 !/docs/dual-ass-preview.png

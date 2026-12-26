@@ -130,9 +130,10 @@ impl BatchUi {
 impl Studio {
     pub(super) fn batch_page(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("batch-settings")
-            .default_width(365.)
+            .default_width(380.)
             .resizable(true)
             .show(ctx, |ui| {
+                ui.add_space(4.);
                 ui.heading("일괄 적용할 OCR 설정");
                 ui.label(&self.device_info);
                 ui.small("시작할 때의 모델·FPS·전처리와 자막 영역을 모든 영상에 적용합니다.");
@@ -170,14 +171,15 @@ impl Studio {
                     self.batch.open=false;self.guide_open=false;
                     if self.video.is_none(){if let Some(item)=self.batch.plan.as_ref().and_then(|p|p.items.first()){self.submit(Job::Open(item.input.clone(),self.settings.clone()));}else{self.choose_open();}}
                 }
-                if let Some(v)=&self.video{ui.label(format!("영역 기준 영상: {}",v.path.file_name().unwrap_or_default().to_string_lossy()));}else{ui.colored_label(egui::Color32::YELLOW,"먼저 기준 영상에서 자막 영역을 지정하세요.");}
+                if let Some(v)=&self.video{ui.label(format!("영역 기준 영상: {}",v.path.file_name().unwrap_or_default().to_string_lossy()));}else if self.presets.current().is_none(){ui.colored_label(ui.visuals().warn_fg_color,"먼저 기준 영상에서 자막 영역을 지정하세요.");}
             });
+            if !self.presets.all().is_empty(){ui.add_enabled_ui(!self.busy,|ui|ui.horizontal(|ui|{ui.label("저장한 영역");self.preset_picker(ui);ui.small("고르면 기준 영상을 열지 않아도 됩니다.");}));}
             for track in self.tracks(){ui.small(format!("{} 영역: x {:.1}% / y {:.1}% / 가로 {:.1}% / 세로 {:.1}%",track.lane.label(),track.region.x*100.,track.region.y*100.,track.region.w*100.,track.region.h*100.));}
             ui.small("영역은 원본 영상 대비 비율로 적용합니다. 해상도가 달라도 같은 상대 위치를 사용하며 자막 배치가 다른 영상은 따로 처리하세요.");
-            if self.dual_regions&&self.batch.format!=batch::Format::Ass{ui.colored_label(egui::Color32::YELLOW,"좌우 배치를 유지하려면 ASS를 선택하세요.");}
+            if self.dual_regions&&self.batch.format!=batch::Format::Ass{ui.colored_label(ui.visuals().warn_fg_color,"좌우 배치를 유지하려면 ASS를 선택하세요.");}
             ui.horizontal_wrapped(|ui|{
-                let can_start=!self.busy&&self.video.is_some()&&self.batch.plan.as_ref().is_some_and(|p|!p.items.is_empty());
-                if ui.add_enabled(can_start,egui::Button::new("일괄 추출 시작")).clicked(){
+                let can_start=!self.busy&&(self.video.is_some()||self.presets.current().is_some())&&self.batch.plan.as_ref().is_some_and(|p|!p.items.is_empty());
+                if ui.add_enabled(can_start,self.theme.primary("일괄 추출 시작")).clicked(){
                     self.stop_playback();self.batch.stop.store(false,Ordering::Relaxed);self.batch.active=true;self.batch.current=None;self.batch.phase=None;self.batch.fraction=None;self.batch.started=Some(Instant::now());self.batch.elapsed=0.;self.batch.close_when_done=false;
                     let plan=self.batch.plan.clone().unwrap();self.batch.outcomes=vec![batch::Outcome::Pending;plan.items.len()];
                     let request=batch::Request{plan,settings:self.settings.clone(),tracks:self.tracks(),skip_existing:self.batch.skip_existing};
@@ -185,7 +187,7 @@ impl Studio {
                 }
                 if self.batch.active {
                     if ui.add_enabled(!self.batch.stop.load(Ordering::Relaxed),egui::Button::new("현재 영상 완료 후 중지")).clicked(){self.batch.stop.store(true,Ordering::Relaxed);}
-                    if self.batch.stop.load(Ordering::Relaxed){ui.colored_label(egui::Color32::YELLOW,"중지 예약됨 · 현재 영상의 자막 저장 후 다음 영상으로 넘어가지 않습니다.");}
+                    if self.batch.stop.load(Ordering::Relaxed){ui.colored_label(ui.visuals().warn_fg_color,"중지 예약됨 · 현재 영상의 자막 저장 후 다음 영상으로 넘어가지 않습니다.");}
                 }
                 ui.label(format!("{} / {}FPS",model_label(&self.settings.model),self.settings.fps));
             });
@@ -203,7 +205,7 @@ impl Studio {
             let elapsed=self.batch.started.map_or(self.batch.elapsed,|start|start.elapsed().as_secs_f64());
             ui.small(format!("경과 {}분 {:02}초 · 전체 진행률은 처리한 영상 개수 기준입니다.",elapsed as u64/60,elapsed as u64%60));
             ui.label(&self.status);ui.separator();
-            ui.horizontal(|ui|{ui.strong("영상 목록 · 입력 → 자막 저장 위치");ui.small("실패한 행에 마우스를 올리면 원인을 확인할 수 있습니다.");});
+            ui.horizontal(|ui|{ui.strong("영상 목록 · 입력 → 자막 저장 위치");ui.small("실패하거나 못 읽은 장면이 있는 행에 마우스를 올리면 원인을 확인할 수 있습니다.");});
             if let Some(plan)=&self.batch.plan {
                 if plan.items.is_empty(){ui.label("지원하는 영상이 없습니다. 입력 폴더와 확장자를 확인하세요.");}
                 egui::ScrollArea::both().id_salt("batch-items").auto_shrink([false,false]).show_rows(ui,30.,plan.items.len(),|ui,range|{
@@ -216,8 +218,8 @@ impl Studio {
                             ui.add_sized([240.,24.],egui::Label::new(input.display().to_string()).truncate()).on_hover_text(item.input.display().to_string());
                             ui.label("→");ui.add_sized([240.,24.],egui::Label::new(output.display().to_string()).truncate()).on_hover_text(item.output.display().to_string());
                             let text=if self.batch.current==Some(index){"처리 중".into()}else{state.label()};
-                            let label=ui.colored_label(if matches!(state,batch::Outcome::Failed{..}){egui::Color32::LIGHT_RED}else{egui::Color32::LIGHT_GREEN},text);
-                            if let batch::Outcome::Failed{error}=state{label.on_hover_text(error);}
+                            let label=ui.colored_label(match state{batch::Outcome::Failed{..}=>ui.visuals().error_fg_color,batch::Outcome::Saved{skipped,..} if !skipped.is_empty()=>ui.visuals().warn_fg_color,batch::Outcome::Pending=>self.theme.muted(),_=>self.theme.good()},text);
+                            if let Some(detail)=state.detail(){label.on_hover_text(detail);}
                         });
                     }
                 });
@@ -265,6 +267,8 @@ mod tests {
             outcome: batch::Outcome::Saved {
                 segments: 1,
                 seconds: 1.,
+                skipped: vec![],
+                doubts: vec![],
             },
         });
         assert_eq!(ui.complete_count(), 1);

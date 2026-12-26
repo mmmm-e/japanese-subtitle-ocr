@@ -7,7 +7,7 @@ fn main() -> anyhow::Result<()> {
     let root = PathBuf::from(
         std::env::args_os()
             .nth(1)
-            .expect("Pass an existing video's cache directory"),
+            .expect("Pass the cache directory of a video extracted with its frames kept"),
     );
     let v: Video = serde_json::from_slice(&std::fs::read(root.join("metadata.json"))?)?;
     let frames: Vec<Frame> =

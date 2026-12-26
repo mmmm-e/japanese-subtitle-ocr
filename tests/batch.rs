@@ -67,6 +67,9 @@ impl OcrBackend for Mock {
     fn identity(&self) -> String {
         "batch-mock-v1".into()
     }
+    fn usable(&self) -> bool {
+        !self.fail
+    }
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             input: "cropped_text_image".into(),
@@ -415,5 +418,74 @@ fn request_stop_on_last_video_reports_completion() -> anyhow::Result<()> {
     )?;
     assert!(!report.stopped);
     assert_eq!(report.saved(), 1);
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_does_not_hide_the_others() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, input, output) = tree()?;
+    let locked = input.join("System Volume Information");
+    std::fs::create_dir_all(&locked)?;
+    std::fs::create_dir_all(input.join("z"))?;
+    std::fs::write(input.join("a.mp4"), b"")?;
+    std::fs::write(input.join("z/b.mp4"), b"")?;
+    let allow =
+        |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    allow(&locked, 0)?;
+    let c = AtomicBool::new(false);
+    let plan = scan(&input, &output, Format::Ass, &c);
+    allow(&locked, 0o755)?;
+    let plan = plan?;
+    let names: Vec<_> = plan
+        .items
+        .iter()
+        .map(|i| i.input.file_name().unwrap())
+        .collect();
+    assert_eq!(names, ["a.mp4", "b.mp4"]);
+    assert_eq!(plan.unreadable, [std::fs::canonicalize(&locked)?]);
+    assert!(plan.notice().contains("영상 2개"));
+    assert!(plan.notice().contains("System Volume Information"));
+    // The chosen folder itself still has to be readable.
+    allow(&input, 0)?;
+    let refused = scan(&input, &output, Format::Ass, &c);
+    allow(&input, 0o755)?;
+    assert!(refused.is_err());
+    let plan = scan(&input, &output, Format::Ass, &c)?;
+    assert!(plan.unreadable.is_empty() && !plan.notice().contains("읽을 수 없"));
+    Ok(())
+}
+#[test]
+fn finished_videos_give_their_frames_back_unless_told_otherwise() -> anyhow::Result<()> {
+    for drop_frames in [true, false] {
+        let (_temp, input, output) = tree()?;
+        source(&input.join("01.mp4"))?;
+        let hard = Arc::new(AtomicBool::new(false));
+        let mut req = request(scan(&input, &output, Format::Srt, &hard)?, false);
+        req.settings.drop_frames = drop_frames;
+        let video = probe(&req.plan.items[0].input, &req.settings, &hard)?;
+        let frames = || -> anyhow::Result<bool> {
+            let dir = format!("frames-{}-pts-v1", req.settings.fps);
+            Ok(video_cache(&video)?.join(dir).exists())
+        };
+        let go = |fail| {
+            let make = || {
+                Ok(mock(
+                    Default::default(),
+                    Default::default(),
+                    hard.clone(),
+                    false,
+                    fail,
+                ))
+            };
+            run(&req, &hard, &AtomicBool::new(false), make, |_| {})
+        };
+        // A failed video keeps them for the next try.
+        assert_eq!(go(true)?.saved(), 0);
+        assert!(frames()?, "failed");
+        assert_eq!(go(false)?.saved(), 1);
+        assert_eq!(frames()?, !drop_frames, "saved");
+        assert!(output.join("01.srt").exists());
+    }
     Ok(())
 }

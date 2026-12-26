@@ -6,6 +6,7 @@ import sys
 import time
 count = 0
 model = "mock"
+inference = {}
 for line in sys.stdin:
     req = json.loads(line)
     op = req['op']
@@ -13,8 +14,9 @@ for line in sys.stdin:
         break
     if op == 'init':
         model = req.get('model', 'mock')
+        inference = {k:req.get(k) for k in ('max_pixels', 'detect', 'outlined_only')}
     result = {'model':model, 'pid':os.getpid(),
-              'inference':{'max_pixels':req.get('max_pixels')}, 'revision':'v1', 'device':'cpu',
+              'inference':inference, 'revision':'v1', 'device':'cpu',
               'capabilities':{'input':'cropped_text_image','gpu':False,'confidence':False,
                               'max_concurrency':1,'internal_grayscale':False,'multiline_reliable':False}}
     if op == 'ocr':
@@ -23,6 +25,8 @@ for line in sys.stdin:
             os._exit(7)
         if name == 'cancel':
             time.sleep(30)
+        if name == 'slow':
+            time.sleep(0.6)
         if name == 'error':
             print(json.dumps({'id':req['id'],'ok':False,'error':'controlled model failure'}),flush=True)
             continue
