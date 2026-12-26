@@ -283,7 +283,7 @@ fn colours_travel_from_compressed_video_to_ass() -> anyhow::Result<()> {
     let [r, g, b] = rows[0].colors.unwrap().outline;
     let ass = ass::render(&rows)?;
     // Outlines of 5 px around characters of 63 px, for characters of about 34 in the file.
-    let borders = ass::Borders::new(&rows);
+    let borders = ass::Borders::new(&rows, &Default::default());
     let border = borders.of(&rows[0], None);
     assert!((2.1..3.1).contains(&border), "{border}");
     let tags = format!("\\1c&HFFFFFF&\\3c&H{b:02X}{g:02X}{r:02X}&\\bord{border}}}青");

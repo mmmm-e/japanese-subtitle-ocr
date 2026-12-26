@@ -309,6 +309,9 @@ pub struct Look {
     pub font: Option<String>,
     /// On a picture 1080 high.
     pub size: f32,
+    /// One outline width for all subtitles, in thousandths of the letter height. Without it each
+    /// keeps the width that was read from the picture.
+    pub border: Option<u16>,
     /// Puts the font into the file.
     pub embed: bool,
 }
@@ -317,12 +320,14 @@ impl Default for Look {
         Self {
             font: None,
             size: FONT,
+            border: None,
             embed: true,
         }
     }
 }
 impl Look {
     pub const SIZES: std::ops::RangeInclusive<f32> = 20.0..=120.0;
+    pub const BORDERS: std::ops::RangeInclusive<u16> = 0..=400;
     pub fn chosen(&self, own: &[&'static Font]) -> Option<&'static Font> {
         let mut all = FONTS.iter().chain(own.iter().copied());
         all.find(|f| self.font.as_deref() == Some(f.id))
@@ -336,5 +341,8 @@ impl Look {
     /// A size from a file may be anything.
     pub fn size(&self) -> f32 {
         self.size.clamp(*Self::SIZES.start(), *Self::SIZES.end())
+    }
+    pub fn border(&self) -> Option<u16> {
+        self.border.map(|w| w.min(*Self::BORDERS.end()))
     }
 }

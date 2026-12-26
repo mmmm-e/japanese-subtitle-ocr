@@ -355,26 +355,36 @@ fn time_cell(ui: &mut egui::Ui, time: &mut f64) {
         timestamp(exact)
     ));
 }
+/// The outline widths of subtitles that do not have their own.
+#[derive(Clone, Copy)]
+struct Widths {
+    usual: u16,
+    /// Counts for all subtitles, so that none can have its own.
+    all: Option<u16>,
+}
 /// Buttons for the letters and the outline, and the outline width. Returns whether one changed.
-fn style_edit(ui: &mut egui::Ui, colors: &mut TextColors, usual: u16) -> bool {
+fn style_edit(ui: &mut egui::Ui, colors: &mut TextColors, widths: Widths) -> bool {
     let letter = ui
         .color_edit_button_srgb(&mut colors.fill)
         .on_hover_text("글자색. 눌러서 바꿉니다.");
     let outline = ui
         .color_edit_button_srgb(&mut colors.outline)
         .on_hover_text("테두리색. 눌러서 바꿉니다.");
-    let mut percent = colors.width.unwrap_or(usual) as f32 / 10.;
+    let shown = widths.all.or(colors.width).unwrap_or(widths.usual);
+    let mut percent = shown as f32 / 10.;
     // A width that was read from the picture must not change by being shown.
     let range = percent.min(1.)..=percent.max(40.);
     let width = ui
-        .add(
+        .add_enabled(
+            widths.all.is_none(),
             egui::DragValue::new(&mut percent)
                 .speed(0.1)
                 .range(range)
                 .max_decimals(1)
                 .suffix("%"),
         )
-        .on_hover_text("테두리 굵기(글자 높이에 대한 비율). 좌우로 끌거나 눌러서 바꿉니다.");
+        .on_hover_text("테두리 굵기(글자 높이에 대한 비율). 좌우로 끌거나 눌러서 바꿉니다.")
+        .on_disabled_hover_text("모든 자막에 같은 굵기를 쓰고 있습니다. 자막마다 정하려면 저장 형식을 ASS로 고르고 ‘테두리’를 ‘원본대로’로 바꾸세요.");
     if width.changed() {
         colors.width = Some((percent * 10.).round() as u16);
     }
@@ -391,7 +401,7 @@ fn accent_cell(
     ui: &mut egui::Ui,
     row: &Segment,
     selection: Option<std::ops::Range<usize>>,
-    usual: u16,
+    widths: Widths,
 ) -> Option<AccentEdit> {
     if row.accents.is_empty() && selection.is_none() {
         return None;
@@ -404,8 +414,9 @@ fn accent_cell(
             ui.push_id(index, |ui| {
                 ui.horizontal(|ui| {
                     let mut colors = accent.colors;
-                    let usual = row.colors.and_then(|c| c.width).unwrap_or(usual);
-                    if style_edit(ui, &mut colors, usual) {
+                    let own = row.colors.and_then(|c| c.width);
+                    let usual = own.unwrap_or(widths.usual);
+                    if style_edit(ui, &mut colors, Widths { usual, ..widths }) {
                         result = Some(AccentEdit::Recolor(accent.colors, colors));
                     }
                     if row.text.contains(&accent.text) {
@@ -495,14 +506,14 @@ fn shown(rows: &[Segment], time: f64, lane: SubtitleLane) -> impl Iterator<Item 
 fn color_cell(
     ui: &mut egui::Ui,
     colors: Option<TextColors>,
-    usual: u16,
+    widths: Widths,
 ) -> Option<Option<TextColors>> {
     let mut edited = colors.unwrap_or_default();
     let mut result = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().interact_size.x = 26.;
         ui.spacing_mut().item_spacing.x = 4.;
-        if style_edit(ui, &mut edited, usual) {
+        if style_edit(ui, &mut edited, widths) {
             result = Some(Some(edited));
         }
         if colors.is_none() {
@@ -1514,6 +1525,37 @@ impl Studio {
                 )
                 .on_hover_text("세로 1080 화면 기준의 글자 크기입니다. 기본은 42이며, 영상 크기에 맞춰 함께 커지고 작아집니다.");
             settled = !size.dragged();
+            ui.label("테두리");
+            let same = self.look.border.is_some();
+            egui::ComboBox::from_id_salt("subtitle-border")
+                .selected_text(if same { "모두 같게" } else { "원본대로" })
+                .width(80.)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(!same, "원본대로").clicked() {
+                        self.look.border = None;
+                    }
+                    if ui.selectable_label(same, "모두 같게").clicked() && !same {
+                        self.look.border = Some(self.widths().usual.min(*Look::BORDERS.end()));
+                    }
+                })
+                .response
+                .on_hover_text("원본대로: 화면에서 잰 굵기와 표에서 고친 굵기를 자막마다 씁니다.\n모두 같게: 숫자 하나를 모든 자막에 씁니다. 표의 굵기는 지워지지 않고 남습니다.");
+            if let Some(width) = &mut self.look.border {
+                let mut percent = *width as f32 / 10.;
+                let edit = ui
+                    .add(
+                        egui::DragValue::new(&mut percent)
+                            .range(0.0..=*Look::BORDERS.end() as f32 / 10.)
+                            .speed(0.1)
+                            .max_decimals(1)
+                            .suffix("%"),
+                    )
+                    .on_hover_text("글자 높이에 대한 비율입니다. 크면 굵어지고 0이면 테두리가 없습니다. 좌우로 끌거나 눌러서 바꿉니다.");
+                if edit.changed() {
+                    *width = (percent * 10.).round() as u16;
+                }
+                settled &= !edit.dragged();
+            }
             let megabytes = font.data.map_or(0., |d| d.len() as f32 * 4. / 3e6);
             ui.add_enabled(
                 font.embeddable,
@@ -1557,8 +1599,15 @@ impl Studio {
         if self.looks_changed && settled {
             self.looks_changed = false;
             if let Err(e) = self.save_look() {
-                self.status = format!("폰트 선택을 저장하지 못해 이번 실행에만 적용합니다: {e}");
+                self.status =
+                    format!("폰트와 테두리 선택을 저장하지 못해 이번 실행에만 적용합니다: {e}");
             }
+        }
+    }
+    fn widths(&self) -> Widths {
+        Widths {
+            usual: color::usual_width(&self.rows).unwrap_or(ass::USUAL_WIDTH),
+            all: self.look.border(),
         }
     }
     fn save_look(&self) -> std::io::Result<()> {
@@ -1598,7 +1647,7 @@ impl Studio {
                 let mut delete=None;
                 let mut recolor=None;
                 let mut accent=None;
-                let usual=color::usual_width(&self.rows).unwrap_or_default().max(10);
+                let widths=self.widths();
                 let (good,muted)=(self.theme.good(),self.theme.muted());
                 let text_width=self.table.text_width();
                 let names=["선택","영역","시작(초)","종료(초)","일본어 자막 · 직접 수정","글자·테두리 색","검토 필요","모델","원본 확인",""];
@@ -1621,7 +1670,7 @@ impl Studio {
                             });
                         }
                         let picked=selected_words(ui,edited.id,&row.text);
-                        if let Some(edit)=accent_cell(ui,row,picked,usual){accent=Some((index,edit));}
+                        if let Some(edit)=accent_cell(ui,row,picked,widths){accent=Some((index,edit));}
                         let missing=ui.fonts(|fonts|row.text.chars().filter(|c|!c.is_control()&&!fonts.has_glyph(&egui::FontId::proportional(14.),*c)).take(4).map(|c|format!("U+{:04X}",c as u32)).collect::<Vec<_>>());
                         if !missing.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,format!("현재 폰트로 표시할 수 없는 문자: {}",missing.join(", "))).on_hover_text("네모 표시가 OCR 오류가 아니라 폰트 문제일 수 있습니다. 원본 문자열과 코드는 보존됩니다.");}
                         if row.variants.iter().any(|v|v.text!=row.text) {
@@ -1635,7 +1684,7 @@ impl Studio {
                             });
                         }
                     });
-                    if let Some(colors)=cells.cell(|ui|color_cell(ui,row.colors,usual)){recolor=Some((index,colors));}
+                    if let Some(colors)=cells.cell(|ui|color_cell(ui,row.colors,widths)){recolor=Some((index,colors));}
                     cells.cell(|ui|ui.checkbox(&mut row.review,""));
                     cells.cell(|ui|ui.colored_label(if row.start<=self.time&&self.time<row.end{good}else{muted},short_model(&row.model))
                         .on_hover_text(format!("모델: {}\n실제 커밋: {}\n최초 한 장 처리: {:.0}ms\n신뢰도: {}\n같은 자막 관찰: {}회\n잘린 이미지: {}",row.model,row.revision,row.elapsed_ms,row.confidence.map(|c|c.to_string()).unwrap_or_else(||"미제공".into()),row.observations,row.crop.display())));
@@ -2010,7 +2059,7 @@ impl Studio {
                         egui::Color32::WHITE,
                     );
                     if self.show_subtitles {
-                        let borders=ass::Borders::new(&self.rows);
+                        let borders=ass::Borders::new(&self.rows,&self.look);
                         let font=self.font();
                         for lane in [SubtitleLane::Single,SubtitleLane::Left,SubtitleLane::Right] {
                             let bounds=match lane {
@@ -2036,7 +2085,7 @@ impl Studio {
                                 .collect();
                             widths.sort_by(|a,b|b.total_cmp(a));
                             widths.dedup();
-                            for width in widths {
+                            for width in widths.into_iter().filter(|w|*w>0.) {
                                 let outline=layout(Some(width));
                                 // The inner ring closes the gap that thin strokes would leave.
                                 for step in 0..32 {
@@ -2331,7 +2380,18 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let text = ui.add(egui::TextEdit::multiline(&mut row.text).desired_width(350.));
                 let picked = selected_words(ui, text.id, &row.text);
-                out = Some((text.rect, accent_cell(ui, row, picked, 100)));
+                out = Some((
+                    text.rect,
+                    accent_cell(
+                        ui,
+                        row,
+                        picked,
+                        Widths {
+                            usual: 100,
+                            all: None,
+                        },
+                    ),
+                ));
             });
         });
         out.unwrap()

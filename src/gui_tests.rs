@@ -782,7 +782,7 @@ fn the_chosen_font_is_seen_and_saved() {
     let look = Look {
         font: Some("black-han-sans".into()),
         size: 84.,
-        embed: true,
+        ..Look::default()
     };
     assert_eq!(gui.app.look, look);
     assert!(!gui.app.looks_changed);
@@ -794,6 +794,40 @@ fn the_chosen_font_is_seen_and_saved() {
     gui.wait("save", |a| !a.busy);
     let ass = std::fs::read_to_string(path).unwrap();
     assert!(ass.contains("Style: Single,Black Han Sans,84,") && ass.contains("[Fonts]"));
+}
+#[test]
+fn one_outline_for_all_subtitles_can_be_chosen_and_left_again() {
+    let mut gui = Gui::new();
+    gui.open(OTHER);
+    gui.app.rows = rows(&["하나", "둘"]);
+    gui.app.export_format = 3;
+    gui.rest(2);
+    // The width in the table is the one that is saved.
+    gui.find("6.0%");
+    let own = Some(TextColors {
+        width: Some(123),
+        ..Default::default()
+    });
+    gui.app.rows[0].colors = own;
+    gui.rest(2);
+    gui.press("원본대로");
+    gui.press("모두 같게");
+    gui.rest(2);
+    // Starts with what the subtitles have.
+    assert_eq!(gui.app.look.border, Some(123));
+    gui.press("12.3%");
+    gui.frame(vec![Input::Text("20".into())]);
+    gui.key(Key::Enter, Modifiers::NONE);
+    gui.rest(2);
+    assert_eq!(gui.app.look.border, Some(200));
+    assert!(!gui.app.looks_changed);
+    assert!(gui.seen("12.3%").is_none(), "The table shows what is saved");
+    gui.press("모두 같게");
+    gui.press("원본대로");
+    gui.rest(2);
+    assert_eq!(gui.app.look, Look::default());
+    assert_eq!(gui.app.rows[0].colors, own);
+    gui.find("12.3%");
 }
 #[test]
 fn a_font_put_into_the_folder_is_there_on_return() {

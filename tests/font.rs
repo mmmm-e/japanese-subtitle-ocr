@@ -165,6 +165,49 @@ fn outlines_grow_with_the_letters() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
+fn one_outline_for_all_is_written_once() -> anyhow::Result<()> {
+    use japanese_subtitle_ocr::color::{Accent, TextColors};
+    let width = |width| TextColors {
+        width: Some(width),
+        ..Default::default()
+    };
+    let mut rows = [row("字"), row("二字")];
+    rows[0].colors = Some(width(100));
+    rows[1].accents = vec![Accent {
+        text: "字".into(),
+        colors: width(300),
+        nth: 0,
+    }];
+    let ass = |border, size| {
+        let look = Look {
+            border,
+            size,
+            ..with("yu-gothic")
+        };
+        render(&rows, &look)
+    };
+    let outline = |ass: &str| -> Vec<String> {
+        let styles = ass.lines().filter(|l| l.starts_with("Style: "));
+        styles
+            .map(|l| l.split(',').nth(16).unwrap().into())
+            .collect()
+    };
+    assert_eq!(ass(None, 42.)?.matches("\\bord").count(), 3);
+    for (border, size, written) in [
+        (200, 42., "6.7"),
+        (200, 84., "13.4"),
+        (1, 42., "0.5"),
+        (0, 42., "0"),
+        (u16::MAX, 42., "13.4"),
+    ] {
+        let ass = ass(Some(border), size)?;
+        assert_eq!(outline(&ass), [written; 3], "{border}");
+        // Only the style needs a change to try another one in a subtitle editor.
+        assert!(!ass.contains("\\bord"));
+    }
+    Ok(())
+}
+#[test]
 fn other_formats_have_no_font() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut row = row("한글");
