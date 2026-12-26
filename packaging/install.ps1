@@ -94,7 +94,9 @@ try {
     Say '확인'
     $check = "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
     $gpu = & "$root\.venv-vl\Scripts\python.exe" -c $check
-    if ($LASTEXITCODE) { throw 'PyTorch를 실행하지 못했습니다.' }
+    if ($LASTEXITCODE) {
+        throw 'PyTorch를 실행하지 못했습니다. https://aka.ms/vs/17/release/vc_redist.x64.exe (Microsoft Visual C++ 재배포 가능 패키지)를 받아 설치한 뒤 다시 실행하세요.'
+    }
     if ($gpu) { Write-Host "그래픽카드를 사용합니다: $gpu" }
     else { Write-Host 'NVIDIA 그래픽카드를 찾지 못해 CPU로 처리합니다. 느리지만 쓸 수 있습니다. 카드가 있다면 드라이버를 업데이트하세요.' }
     Write-Host ''

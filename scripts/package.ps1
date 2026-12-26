@@ -8,7 +8,11 @@ if (Test-Path $out) { throw "$out 폴더가 이미 있습니다. 옮기거나 �
 New-Item -ItemType Directory "$out/worker", "$out/setup", "$out/licenses/fonts" | Out-Null
 
 # Named one by one, so that nothing private from a working folder comes along.
-Copy-Item target/release/japanese-subtitle-ocr.exe $out
+$exe = Get-Item target/release/japanese-subtitle-ocr.exe
+if ([Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($exe)) -match 'VCRUNTIME140') {
+    throw 'exe에 Visual C++ 런타임이 들어 있지 않습니다. RUSTFLAGS에 -C target-feature=+crt-static을 넣고 다시 빌드하세요.'
+}
+Copy-Item $exe $out
 foreach ($name in 'backends.py', 'detector.py', 'ocr_worker.py', 'outline.npz', 'requirements.txt',
     'requirements-lock.txt', 'requirements-vl.txt', 'requirements-vl-lock.txt') {
     Copy-Item "worker/$name" "$out/worker"
