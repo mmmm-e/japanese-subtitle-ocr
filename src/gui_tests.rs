@@ -180,6 +180,15 @@ fn a_click_on_the_video_keeps_the_area() {
     gui.drag(&[at + vec2(100., 40.), at + vec2(103., 40.)]);
     assert!(area(&gui)[0] > x);
 }
+/// What the app complains about, except that this computer has no sound device.
+fn complaint(app: &Studio) -> &str {
+    let text = app.diagnostic_details.as_str();
+    if text.ends_with("No audio output device: NoDevice") {
+        ""
+    } else {
+        text
+    }
+}
 #[test]
 fn the_end_of_a_video_is_no_error_and_playing_starts_over() {
     for path in [OTHER, VIDEO] {
@@ -192,13 +201,13 @@ fn the_end_of_a_video_is_no_error_and_playing_starts_over() {
                 || a.playback_status.contains("준비됨")
                 || a.playback_status.contains("무음")
         });
-        assert_eq!(gui.app.diagnostic_details, "", "{path}");
+        assert_eq!(complaint(&gui.app), "", "{path}");
         let end = gui.app.video.as_ref().unwrap().duration;
         assert!(gui.app.time > end - 0.2, "{path}: {}", gui.app.time);
         gui.key(Key::Space, Modifiers::NONE);
         assert!(gui.app.playing);
         gui.wait("start over", |a| a.time > 0.1 && a.time < 1.5);
-        assert_eq!(gui.app.diagnostic_details, "", "{path}");
+        assert_eq!(complaint(&gui.app), "", "{path}");
     }
 }
 #[test]
