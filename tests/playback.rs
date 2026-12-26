@@ -68,6 +68,22 @@ fn playback_pause_resume_seek_and_end() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
+fn sound_can_be_used_again_after_a_player_is_gone() -> anyhow::Result<()> {
+    let settings = Settings::default();
+    let video = probe(
+        std::path::Path::new("fixtures/재생 audio test.mp4"),
+        &settings,
+        &AtomicBool::new(false),
+    )?;
+    // Without a sound device it plays silently, which is fine here too.
+    for _ in 0..4 {
+        let mut player = Player::new();
+        player.load(video.clone(), settings.clone(), 0., true, 0.);
+        wait_frame(&player, 0.);
+    }
+    Ok(())
+}
+#[test]
 fn broken_decoder_reports_error() -> anyhow::Result<()> {
     let mut player = Player::new();
     let s = Settings {

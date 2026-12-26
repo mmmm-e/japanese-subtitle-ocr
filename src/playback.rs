@@ -1,6 +1,6 @@
 use crate::{capture, command, install_hint, packaged, Segment, Settings, Video};
 use anyhow::{Context, Result};
-use rodio::{OutputStream, Sink, Source};
+use rodio::{cpal::traits::HostTrait, OutputStream, Sink, Source};
 use std::{
     collections::VecDeque,
     io::Read,
@@ -8,7 +8,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
-        Arc, Mutex,
+        Arc, Mutex, Once,
     },
     thread,
     time::{Duration, Instant},
@@ -17,6 +17,25 @@ const FPS: f64 = 30.;
 const RATE: u32 = 48000;
 const CHANNELS: u16 = 2;
 
+/// On Windows the audio library shares one object among all threads, but Windows takes it away
+/// when the thread that made it ends. So let that be a thread that never does.
+fn keep_audio_usable() {
+    static ONCE: Once = Once::new();
+    if !cfg!(windows) {
+        return;
+    }
+    ONCE.call_once(|| {
+        let (made, wait) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = rodio::cpal::default_host().default_output_device();
+            let _ = made.send(());
+            loop {
+                thread::park();
+            }
+        });
+        let _ = wait.recv();
+    });
+}
 pub fn subtitle_text(rows: &[Segment], time: f64) -> String {
     rows.iter()
         .filter(|r| r.start <= time && time < r.end)
@@ -376,6 +395,7 @@ impl Session {
         Ok(result)
     }
     fn start_audio(&mut self, v: &Video, s: &Settings, start: f64, volume: f32) -> Result<()> {
+        keep_audio_usable();
         let (stream, handle) = OutputStream::try_default().context("No audio output device")?;
         let sink = Sink::try_new(&handle)?;
         sink.pause();
