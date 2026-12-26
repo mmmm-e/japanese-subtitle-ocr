@@ -15,4 +15,6 @@
 | Rust 의존성 | `Cargo.lock`의 버전 및 각 crate의 라이선스 확인 |
 | Python 의존성 | `worker/requirements*.txt`의 버전 및 각 패키지의 라이선스 확인 |
 
-가상환경, 모델 가중치, FFmpeg 바이너리는 소스 저장소에 포함하지 않습니다. 향후 설치 프로그램이나 바이너리 묶음을 배포할 때는 실제 포함하는 구성요소에 맞춰 라이선스 및 고지 파일을 제공해야 합니다.
+가상환경, 모델 가중치, FFmpeg 바이너리는 소스 저장소와 배포용 압축 파일에 포함하지 않습니다. 압축 파일의 `licenses` 폴더에는 실행 파일에 든 폰트와 Rust 라이브러리의 라이선스가 있습니다.
+
+`처음 한 번 설치.bat`은 사용자의 PC에서 다음을 각 배포처로부터 직접 받습니다: [uv](https://github.com/astral-sh/uv)(MIT/Apache-2.0)와 uv가 받는 [Python](https://github.com/astral-sh/python-build-standalone), [gyan.dev의 FFmpeg essentials 빌드](https://github.com/GyanD/codexffmpeg)(GPLv3), PyPI와 PyTorch의 Python 패키지.

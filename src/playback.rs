@@ -1,4 +1,4 @@
-use crate::{capture, command, Segment, Settings, Video};
+use crate::{capture, command, install_hint, packaged, Segment, Settings, Video};
 use anyhow::{Context, Result};
 use rodio::{OutputStream, Sink, Source};
 use std::{
@@ -311,7 +311,7 @@ impl Session {
             .stdout(Stdio::piped())
             .stderr(Stdio::from(log))
             .spawn()
-            .context("Cannot start playback FFmpeg")?;
+            .with_context(|| install_hint("FFmpeg", packaged()))?;
         let mut stdout = child.stdout.take().unwrap();
         let video = Process(child);
         let (tx, frames) = mpsc::sync_channel(3);

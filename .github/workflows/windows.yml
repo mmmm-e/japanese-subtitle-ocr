@@ -1,0 +1,113 @@
+name: Windows
+
+on:
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+  APP: japanese-subtitle-ocr-windows
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy,rustfmt
+      - name: FFmpeg
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/install.ps1 -FFmpegOnly
+          "$PWD" >> $env:GITHUB_PATH
+      - name: Check, test and build
+        run: ./scripts/verify.ps1
+      - name: Package
+        run: |
+          ./scripts/package.ps1
+          cargo build --release --example release_smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.APP }}
+          path: outputs/${{ env.APP }}
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke
+          path: target/release/examples/release_smoke.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  # Installs the packaged app the way a user does and reads a video with real models.
+  install:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.APP }}
+          path: 내 앱
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: smoke
+          path: 내 앱
+      - name: Install
+        shell: cmd
+        working-directory: 내 앱
+        run: call "처음 한 번 설치.bat" < NUL
+      - name: Install again
+        shell: cmd
+        working-directory: 내 앱
+        run: call "처음 한 번 설치.bat" < NUL
+      - name: Worker tests
+        working-directory: source/worker
+        run: |
+          & "../../내 앱/.venv-vl/Scripts/python.exe" -m unittest test_detector test_backends
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Extract subtitles
+        working-directory: 내 앱
+        run: ./release_smoke.exe "../source/fixtures/일본어 test.mp4"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, install]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.APP }}
+          path: ${{ env.APP }}
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd "$APP" && zip -qr "../$APP.zip" .)
+          gh release create "$TAG" "$APP.zip" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

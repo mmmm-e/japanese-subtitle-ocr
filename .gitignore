@@ -11,6 +11,9 @@
 /worker/__pycache__/
 /.venv-vl/
 /outputs/
+/.tools/
+/ffmpeg.exe
+/ffprobe.exe
 
 # Local environments, downloaded models, and private inputs
 /.venv-*/

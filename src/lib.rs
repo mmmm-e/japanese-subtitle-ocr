@@ -26,6 +26,19 @@ pub fn model_label(id: &str) -> &str {
         other => other,
     }
 }
+/// Comes with the packaged app and fetches Python, its packages and FFmpeg.
+const INSTALLER: &str = "처음 한 번 설치.bat";
+pub(crate) fn install_hint(program: &str, packaged: bool) -> String {
+    let remedy = if packaged {
+        format!("앱을 끄고 앱 폴더의 ‘{INSTALLER}’을 실행한 뒤 다시 여세요.")
+    } else {
+        "설치했는지, 설정의 실행 파일 경로가 맞는지 확인하세요.".into()
+    };
+    format!("{program} 실행 파일을 찾지 못했습니다. {remedy}")
+}
+pub(crate) fn packaged() -> bool {
+    Path::new(INSTALLER).exists()
+}
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
@@ -70,7 +83,7 @@ fn capture_all(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Cannot start external tool; check executable path")?;
+        .with_context(|| install_hint("FFmpeg", packaged()))?;
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let a = thread::spawn(move || {
@@ -222,7 +235,7 @@ impl Default for Settings {
             vl_max_tokens: 512,
             detect_text: false,
             outlined_only: false,
-            python: if Path::new(".venv/Scripts/python.exe").exists() {
+            python: if packaged() || Path::new(".venv/Scripts/python.exe").exists() {
                 ".venv/Scripts/python.exe".into()
             } else {
                 "python".into()
@@ -623,6 +636,10 @@ impl Worker {
     }
     pub fn start(s: &Settings, c: &AtomicBool) -> Result<Self> {
         check(c)?;
+        // A bare `python` would start whatever Windows finds, often only a link to its store.
+        if packaged() && !Path::new(s.python_executable()).is_file() {
+            bail!(install_hint("Python", true));
+        }
         fs::create_dir_all(".cache")?;
         let log = fs::OpenOptions::new()
             .create(true)
@@ -636,7 +653,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::from(log))
             .spawn()
-            .context("Python worker launch failed")?;
+            .with_context(|| install_hint("Python", packaged()))?;
         let input = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1278,3 +1295,19 @@ pub mod history;
 
 pub mod color;
 pub mod doubt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_missing_program_names_a_way_to_get_it() {
+        let packaged = install_hint("FFmpeg", true);
+        assert!(packaged.contains(INSTALLER));
+        assert!(!install_hint("FFmpeg", false).contains(INSTALLER));
+        // The app looks for the installer by this name, so the package must use it too.
+        assert!(Path::new("packaging").join(INSTALLER).is_file());
+        assert!(include_str!("../scripts/package.ps1").contains(INSTALLER));
+        // This is the source folder, not a packaged app.
+        assert!(!super::packaged());
+    }
+}

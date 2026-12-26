@@ -28,6 +28,20 @@
 
 **Python 환경, FFmpeg 및 모델 파일이 별도로 필요합니다. Python과 모델까지 포함한 단일 독립 실행 exe가 아닙니다.**
 
+## 설치 — 압축 파일로 쓰기
+
+Windows 11 x64에서 Rust나 Visual Studio 없이 쓰는 방법입니다.
+
+1. [Releases](https://github.com/mmmm-e/japanese-subtitle-ocr/releases)에서 `japanese-subtitle-ocr-windows.zip`을 받아 모두 풉니다. 아직 배포한 버전이 없으면 [Actions](https://github.com/mmmm-e/japanese-subtitle-ocr/actions/workflows/windows.yml)의 최근 성공한 실행에서 받을 수 있습니다(GitHub 로그인 필요, 30일 보관).
+2. **처음 한 번 설치.bat**을 실행합니다. Python 3.12, PyTorch, FFmpeg를 그 폴더 안에 받습니다(약 3GB). 이미 설치된 Python이나 PATH, 레지스트리는 바꾸지 않습니다.
+3. `japanese-subtitle-ocr.exe`를 실행합니다. OCR 모델은 앱에서 처음 고를 때 받습니다.
+
+서명하지 않은 프로그램이라 처음에 ‘Windows의 PC 보호’ 창이 나올 수 있습니다. 새 버전은 같은 폴더에 덮어쓰고 설치를 다시 실행하면 되며, 설정은 그대로 남습니다. 폴더를 옮긴 뒤에도 설치를 다시 실행하세요.
+
+### 자동 빌드
+
+`.github/workflows/windows.yml`이 PR마다 Windows에서 검사·테스트·빌드한 뒤, 압축 파일을 사용자처럼 설치해 실제 모델(Hayai, Manga OCR)로 영상을 읽습니다. GPU는 없는 환경이라 CPU로만 확인합니다. `v0.1.0`처럼 `v`로 시작하는 태그를 올리면 같은 확인을 거쳐 Release를 공개합니다. 압축 파일의 내용은 `scripts/package.ps1`, 설치 과정은 `packaging/install.ps1`에 있습니다.
+
 ## 개발 환경
 
 우선 지원 환경은 Windows 11 x64 / Rust Stable MSVC입니다. NVIDIA RTX 3060 Ti 8GB에서 CUDA 추론을 확인했습니다. macOS 및 Apple GPU 가속은 아직 구현하지 않았습니다.
