@@ -1193,7 +1193,6 @@ fn read(
     images: impl Fn(&Segment) -> Vec<RgbImage> + Sync,
     c: &AtomicBool,
 ) -> Result<Vec<Option<Vec<Candidate>>>> {
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 8));
     let next = AtomicUsize::new(0);
     let mut readings: Vec<(usize, Option<Vec<Candidate>>)> = std::thread::scope(|scope| {
         let work = || {
@@ -1207,7 +1206,7 @@ fn read(
             }
             done
         };
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        let workers: Vec<_> = (0..crate::threads()).map(|_| scope.spawn(work)).collect();
         workers
             .into_iter()
             .flat_map(|w| w.join().expect("colour reader"))

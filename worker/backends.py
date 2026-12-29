@@ -92,8 +92,9 @@ class SubtitleBackend(MangaBackend):
 class PaddleVLBackend:
     needs_detection = False
     adapter = "paddle-vl-1.6-v1"
-    # Left as in the model's own settings.
-    generation = {}
+    # The models' own settings turn this off, which only makes them slower: without it every
+    # letter is worked out from the start.
+    generation = {"use_cache": True}
 
     def __init__(self, local, device, request):
         import torch
@@ -143,8 +144,6 @@ def is_scenery(text):
 
 class PaddleMangaBackend(PaddleVLBackend):
     adapter = "paddle-vl-1.8-manga-v1"
-    # The model's own settings turn this off, which only makes it slower.
-    generation = {"use_cache": True}
 
     def recognize(self, image):
         # Readings above the kanji come as <rt>…</rt> behind them. Lines are kept.

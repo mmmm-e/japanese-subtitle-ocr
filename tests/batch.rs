@@ -686,3 +686,73 @@ fn a_translation_that_is_cancelled_waits_for_the_next_time() -> anyhow::Result<(
     }
     Ok(())
 }
+/// Waits while the first video is read until the frames of the second are there.
+struct Watching {
+    next: Video,
+    stop: Arc<AtomicBool>,
+    seen: Rc<Cell<bool>>,
+}
+impl Watching {
+    fn frames(video: &Video) -> PathBuf {
+        video_cache(video).unwrap().join("frames-2-pts-v1")
+    }
+}
+impl OcrBackend for Watching {
+    fn identity(&self) -> String {
+        "watching-v1".into()
+    }
+    fn capabilities(&self) -> Capabilities {
+        unreachable!()
+    }
+    fn recognize(&mut self, _: &Path, _: &AtomicBool) -> anyhow::Result<Recognition> {
+        let ready = Self::frames(&self.next).join("manifest.json");
+        for _ in 0..500 {
+            self.seen.set(self.seen.get() || ready.exists());
+            if self.seen.get() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        Ok(Recognition {
+            text: "字幕".into(),
+            elapsed_ms: 1.,
+            confidence: None,
+            model: "mock".into(),
+            revision: "v1".into(),
+            device: "cpu".into(),
+        })
+    }
+}
+#[test]
+fn the_next_video_is_prepared_early_but_leaves_nothing_after_a_stop() -> anyhow::Result<()> {
+    let (_temp, input, output) = tree()?;
+    source(&input.join("01.mp4"))?;
+    fs::copy(input.join("01.mp4"), input.join("02.mp4"))?;
+    fs::copy(input.join("01.mp4"), input.join("03.mp4"))?;
+    // There is nothing to do for the second one.
+    fs::write(output.join("02.ass"), "")?;
+    let hard = AtomicBool::new(false);
+    let stop = Arc::new(AtomicBool::new(false));
+    let req = request(scan(&input, &output, Format::Ass, &hard)?, true);
+    let open = |i: usize| probe(&req.plan.items[i].input, &req.settings, &hard);
+    let (skipped, next) = (open(1)?, open(2)?);
+    let seen = Rc::new(Cell::new(false));
+    let backend = || -> anyhow::Result<Box<dyn OcrBackend>> {
+        Ok(Box::new(Watching {
+            next: next.clone(),
+            stop: stop.clone(),
+            seen: seen.clone(),
+        }))
+    };
+    let report = run(&req, &hard, &stop, backend, |_| {})?;
+    assert!(seen.get() && report.stopped && report.saved() == 1);
+    assert!(!Watching::frames(&next).exists());
+    assert!(!Watching::frames(&skipped).exists());
+    // Then it is read like any other.
+    stop.store(false, Ordering::Relaxed);
+    let report = run(&req, &hard, &stop, backend, |_| {})?;
+    assert_eq!((report.saved(), report.skipped()), (1, 2));
+    assert!(output.join("03.ass").exists());
+    Ok(())
+}

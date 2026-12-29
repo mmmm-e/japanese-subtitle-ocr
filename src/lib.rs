@@ -213,6 +213,10 @@ impl Settings {
     pub fn ocr_cache_settings(&self) -> String {
         serde_json::json!({"python":self.python_executable(),"worker":self.worker}).to_string()
     }
+    /// Whether the model gets to see something else than the picture itself.
+    fn changes_pictures(&self) -> bool {
+        self.upscale || self.gray || self.contrast != 0. || self.sharpen
+    }
     /// The key used before, still read so that results from earlier runs are not lost.
     fn old_ocr_cache_settings(&self) -> String {
         let mut s = self.clone();
@@ -438,12 +442,13 @@ pub fn preview(v: &Video, t: f64, s: &Settings, c: &AtomicBool) -> Result<image:
 pub fn key(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-/// Publish a complete file or nothing, so an interrupted write leaves no partial cache.
+/// Publish a complete file or nothing, so an interrupted write leaves no partial cache. Only a
+/// power cut could, and whatever is read from the cache is checked: waiting for the disk each
+/// time would take longer than reading the subtitle.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("Cache path has no parent")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
     temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -988,8 +993,53 @@ pub fn pipeline(
     c: &AtomicBool,
     progress: impl FnMut(f32, &[Segment]),
 ) -> Result<Vec<Segment>> {
-    ensure_readable(extract_region(v, frames, region, s, ocr, c, progress)?).map(|e| e.segments)
+    let (result, _) = extract_region(v, frames, region, s, ocr, c, progress)?;
+    ensure_readable(result).map(|e| e.segments)
 }
+/// Threads for work on pictures.
+pub(crate) fn threads() -> usize {
+    thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 8))
+}
+/// Hands what `make` makes of every item to `take`, in order, while other threads already make
+/// the next few.
+fn ahead<T: Sync, R: Send>(
+    items: &[T],
+    make: impl Fn(&T) -> R + Sync,
+    mut take: impl FnMut(usize, R) -> Result<()>,
+) -> Result<()> {
+    let threads = threads();
+    let make = &make;
+    thread::scope(|scope| {
+        let lanes: Vec<_> = (0..threads)
+            .map(|first| {
+                let (tx, rx) = mpsc::sync_channel(1);
+                scope.spawn(move || {
+                    for item in items.iter().skip(first).step_by(threads) {
+                        // After an error or a cancellation nobody waits for more.
+                        if tx.send(make(item)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                rx
+            })
+            .collect();
+        for index in 0..items.len() {
+            let made = lanes[index % threads].recv();
+            take(index, made.context("장면을 준비하던 작업이 멈췄습니다.")?)?;
+        }
+        Ok(())
+    })
+}
+/// The area of a picture the way the model gets to see it, as a PNG and its hash.
+fn prepare(frame: &Frame, region: Region, s: &Settings) -> Result<(String, Vec<u8>)> {
+    let img = preprocess(region.crop(&image::open(&frame.path)?)?, s);
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png)?;
+    let png = png.into_inner();
+    Ok((key(&png), png))
+}
+/// Also returns the picture of the area for every frame.
 fn extract_region(
     v: &Video,
     frames: &[Frame],
@@ -998,7 +1048,7 @@ fn extract_region(
     ocr: &mut dyn OcrBackend,
     c: &AtomicBool,
     mut progress: impl FnMut(f32, &[Segment]),
-) -> Result<Extraction> {
+) -> Result<(Extraction, Vec<PathBuf>)> {
     let root = video_cache(v)?;
     let cropdir = root.join("crops");
     let resultdir = root.join("ocr");
@@ -1007,22 +1057,25 @@ fn extract_region(
     let mut segments = Vec::new();
     let mut skipped = Vec::new();
     let mut previous: Option<(String, Recognition)> = None;
-    for (i, frame) in frames.iter().enumerate() {
+    let mut crops = Vec::with_capacity(frames.len());
+    let identity = ocr.identity();
+    let (settings, old_settings) = (s.ocr_cache_settings(), s.old_ocr_cache_settings());
+    let make = |frame: &Frame| prepare(frame, region, s);
+    ahead(frames, make, |i, prepared| {
         check(c)?;
-        let img = preprocess(region.crop(&image::open(&frame.path)?)?, s);
-        let mut png = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut png, image::ImageFormat::Png)?;
-        let hash = key(png.get_ref());
+        let frame = &frames[i];
+        let (hash, png) = prepared?;
         let crop = cropdir.join(format!("{hash}.png"));
-        if fs::read(&crop).map_or(true, |old| old != *png.get_ref()) {
-            write_atomic(&crop, png.get_ref())?;
+        // Not on the other threads: two of them may have the same picture at the same time.
+        if fs::read(&crop).map_or(true, |old| old != png) {
+            write_atomic(&crop, &png)?;
         }
-        let cached = |settings: String| {
-            let id = key(format!("{}:{hash}:{settings}", ocr.identity()).as_bytes());
+        crops.push(crop.clone());
+        let cached = |settings: &str| {
+            let id = key(format!("{identity}:{hash}:{settings}").as_bytes());
             resultdir.join(format!("{id}.json"))
         };
-        let cache = cached(s.ocr_cache_settings());
-        let old_cache = cached(s.old_ocr_cache_settings());
+        let (cache, old_cache) = (cached(&settings), cached(&old_settings));
         // A failure is tried again: the text detector may have been installed since.
         let read = |path: &Path| read_cache(path).filter(|r: &Recognition| !has_failed(&r.text));
         let same = previous
@@ -1060,7 +1113,8 @@ fn extract_region(
         if i + 1 < frames.len() {
             progress((i + 1) as f32 / frames.len() as f32, &segments);
         }
-    }
+        Ok(())
+    })?;
     if s.merge_similar {
         segments = temporal::merge_repeated_segments(&segments, c)?.segments;
     }
@@ -1070,7 +1124,7 @@ fn extract_region(
         "temporal-v1:{:?}:{}:{}",
         region,
         serde_json::to_string(s)?,
-        ocr.identity()
+        identity
     )
     .as_bytes());
     fs::create_dir_all(root.join("segments"))?;
@@ -1078,35 +1132,26 @@ fn extract_region(
         root.join("segments").join(format!("{id}.json")),
         serde_json::to_vec_pretty(&segments)?,
     )?;
-    Ok(Extraction {
+    let result = Extraction {
         segments,
         skipped,
         judged: None,
-    })
-}
-/// Unprocessed pictures of a subtitle, spread over the time it is shown.
-fn pictures(row: &Segment, frames: &[Frame], tracks: &[RegionTrack]) -> Vec<image::RgbImage> {
-    const ENOUGH: usize = 5;
-    let Some(track) = tracks.iter().find(|t| t.lane == row.lane) else {
-        return Vec::new();
     };
-    let shown: Vec<_> = frames
-        .iter()
-        .filter(|f| row.start <= f.time && f.time < row.end)
-        .collect();
+    Ok((result, crops))
+}
+/// The frames that show a subtitle best, spread over the time it is there.
+fn best_frames(row: &Segment, frames: &[Frame]) -> Vec<usize> {
+    const ENOUGH: usize = 5;
+    let start = frames.partition_point(|f| f.time < row.start);
+    let end = frames.partition_point(|f| f.time < row.end).max(start);
     // It may still be fading at both ends.
-    let shown = if shown.len() > ENOUGH + 1 {
-        &shown[1..shown.len() - 1]
-    } else {
-        &shown[..]
+    let shown = match end - start > ENOUGH + 1 {
+        true => start + 1..end - 1,
+        false => start..end,
     };
     let count = shown.len().min(ENOUGH);
     (0..count)
-        .filter_map(|i| {
-            let frame = shown[(2 * i + 1) * shown.len() / (2 * count)];
-            let picture = track.region.crop(&image::open(&frame.path).ok()?).ok()?;
-            Some(picture.to_rgb8())
-        })
+        .map(|i| shown.start + (2 * i + 1) * shown.len() / (2 * count))
         .collect()
 }
 /// Rows only. Use `extract_tracks` to also learn which frames were skipped.
@@ -1144,12 +1189,13 @@ pub fn extract_tracks(
     }
     let mut complete = Vec::new();
     let mut skipped = Vec::new();
+    let mut crops = Vec::new();
     // Reading colours comes last and takes a small part of the time.
     let ocr_share = if s.colors || s.doubts { 0.95 } else { 1. };
     let mut reported = Instant::now();
     for (index, track) in tracks.iter().enumerate() {
         check(c)?;
-        let part = extract_region(v, frames, track.region, s, ocr, c, |p, current| {
+        let (part, seen) = extract_region(v, frames, track.region, s, ocr, c, |p, current| {
             // Copying all rows for every picture would take ever longer.
             if p < 1. && reported.elapsed() < REPORT_EVERY {
                 return;
@@ -1164,6 +1210,7 @@ pub fn extract_tracks(
             let done = (index as f32 + p) / tracks.len() as f32;
             progress(done * ocr_share, &combined);
         })?;
+        crops.push(seen);
         complete.extend(part.segments.into_iter().map(|mut r| {
             r.lane = track.lane;
             r
@@ -1177,7 +1224,22 @@ pub fn extract_tracks(
     check(c)?;
     let mut judged = None;
     if s.colors || s.doubts {
-        let images = |row: &Segment| pictures(row, frames, tracks);
+        // What the model saw is a fraction of the whole picture, but only good if unchanged.
+        let picture = |track: usize, frame: usize| match s.changes_pictures() {
+            false => image::open(&crops[track][frame]).ok(),
+            true => {
+                let whole = image::open(&frames[frame].path).ok()?;
+                tracks[track].region.crop(&whole).ok()
+            }
+        };
+        let images = |row: &Segment| {
+            let Some(track) = tracks.iter().position(|t| t.lane == row.lane) else {
+                return Vec::new();
+            };
+            let best = best_frames(row, frames).into_iter();
+            best.filter_map(|frame| Some(picture(track, frame)?.to_rgb8()))
+                .collect()
+        };
         let told = color::examine(&mut complete, images, s.colors, s.doubts, c)?;
         judged = s.doubts.then_some(told);
         progress(1., &complete);

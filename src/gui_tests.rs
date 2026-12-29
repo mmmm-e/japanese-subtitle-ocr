@@ -11,6 +11,8 @@ struct Gui {
     ctx: egui::Context,
     app: Studio,
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// How long the window may rest now.
+    pause: Duration,
     now: f64,
     size: egui::Vec2,
     focused: bool,
@@ -28,6 +30,7 @@ impl Gui {
             ctx: egui::Context::default(),
             app,
             shapes: vec![],
+            pause: Duration::ZERO,
             now: 0.,
             size: vec2(1440., 920.),
             focused: true,
@@ -46,7 +49,9 @@ impl Gui {
             ..Default::default()
         };
         let app = &mut self.app;
-        self.shapes = self.ctx.run(input, |ctx| app.draw(ctx)).shapes;
+        let output = self.ctx.run(input, |ctx| app.draw(ctx));
+        self.pause = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        self.shapes = output.shapes;
     }
     fn rest(&mut self, frames: usize) {
         (0..frames).for_each(|_| self.frame(vec![]));
@@ -1008,4 +1013,26 @@ fn a_key_is_never_shown_and_can_be_removed() {
     assert_eq!(gui.app.ai.keys.get(OPENAI).unwrap(), None);
     gui.rest(1);
     gui.find("API 키 붙여넣기");
+}
+#[test]
+fn the_window_rests_when_nothing_happens() {
+    const SHORT: Duration = Duration::from_millis(50);
+    let mut gui = Gui::new();
+    gui.open(OTHER);
+    gui.rest(60);
+    assert!(gui.pause > SHORT * 4, "{:?}", gui.pause);
+    // At the first move it is all there again, and for a while after the last.
+    gui.frame(vec![Input::PointerMoved(pos2(30., 30.))]);
+    assert!(gui.pause <= SHORT);
+    gui.rest(20);
+    assert!(gui.pause <= SHORT);
+    gui.rest(60);
+    assert!(gui.pause > SHORT * 4);
+    for page in [true, false] {
+        gui.app.guide_open = page;
+        gui.app.busy = true;
+        gui.rest(1);
+        assert!(gui.pause <= SHORT);
+        gui.app.busy = false;
+    }
 }

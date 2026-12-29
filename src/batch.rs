@@ -1,6 +1,6 @@
 use crate::{
     ai, ai_translate, check, delete_frames, export, extract_tracks, key, probe, sample,
-    skipped_notice, without_failures, OcrBackend, RegionTrack, Settings, SkippedFrame,
+    skipped_notice, without_failures, OcrBackend, RegionTrack, Settings, SkippedFrame, Video,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,6 +514,57 @@ fn translate_video(
         },
     }
 }
+/// Whether an earlier run left nothing to do for a video.
+fn finished(request: &Request, item: &Item) -> Result<bool> {
+    if !request.skip_existing || !item.output.try_exists()? {
+        return Ok(false);
+    }
+    if !fs::metadata(&item.output)?.is_file() {
+        bail!("출력 자막 경로에 파일 대신 폴더가 있습니다.");
+    }
+    Ok(request.translate.is_none()
+        || translated_output(&request.plan, &item.output).try_exists()?)
+}
+fn open(request: &Request, item: &Item, cancel: &AtomicBool) -> Result<Video> {
+    let canonical = fs::canonicalize(&item.input)?;
+    if !canonical.starts_with(&request.plan.input_root) {
+        bail!("영상 경로가 입력 폴더 밖으로 바뀌었습니다.");
+    }
+    probe(&canonical, &request.settings, cancel)
+}
+/// The video whose frames are prepared while the one before it is read. Its turn comes later:
+/// then the frames are found in the cache, and whatever went wrong happens again and is reported.
+struct Early<'scope> {
+    index: usize,
+    work: thread::ScopedJoinHandle<'scope, Option<Video>>,
+}
+impl<'scope> Early<'scope> {
+    fn start<'env>(
+        scope: &'scope thread::Scope<'scope, 'env>,
+        request: &'env Request,
+        after: usize,
+        cancel: &'env AtomicBool,
+    ) -> Option<Self> {
+        let mut rest = request.plan.items.iter().enumerate().skip(after + 1);
+        let (index, item) = rest.find(|(_, i)| !finished(request, i).unwrap_or(true))?;
+        let work = scope.spawn(move || {
+            let video = open(request, item, cancel).ok()?;
+            let _ = sample(&video, &request.settings, cancel);
+            Some(video)
+        });
+        Some(Self { index, work })
+    }
+    /// Waits for the frames, unless the user has had enough.
+    fn wait(self, cancel: &AtomicBool, enough: &AtomicBool) -> Option<Video> {
+        while !self.work.is_finished() {
+            if cancel.load(Ordering::Relaxed) {
+                enough.store(true, Ordering::Relaxed);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.work.join().ok().flatten()
+    }
+}
 /// The graceful flag is read only between videos, never passed to FFmpeg/OCR.
 /// The separate hard flag is reserved for shutdown/crash handling and tests.
 pub fn run(
@@ -542,158 +594,165 @@ pub fn run(
         cancelled: false,
         fatal_error: None,
     };
-    for (index, item) in plan.items.iter().enumerate() {
-        if hard_cancel.load(Ordering::Relaxed) {
-            report.cancelled = true;
-            break;
-        }
-        if stop_after_current.load(Ordering::Relaxed) {
-            report.stopped = true;
-            break;
-        }
-        notify(Event::Started(index));
-        let start = Instant::now();
-        let result = (|| -> Result<Outcome> {
-            output_parent(plan, &item.output)?;
-            if request.skip_existing && item.output.try_exists()? {
-                if !fs::metadata(&item.output)?.is_file() {
-                    bail!("출력 자막 경로에 파일 대신 폴더가 있습니다.");
-                }
-                if translator.is_none() || translated_output(plan, &item.output).try_exists()? {
+    let enough = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let mut early: Option<Early> = None;
+        for (index, item) in plan.items.iter().enumerate() {
+            if hard_cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
+            if stop_after_current.load(Ordering::Relaxed) {
+                report.stopped = true;
+                break;
+            }
+            notify(Event::Started(index));
+            let start = Instant::now();
+            let result = (|| -> Result<Outcome> {
+                output_parent(plan, &item.output)?;
+                if finished(request, item)? {
                     return Ok(Outcome::Skipped);
                 }
-            }
-            check(hard_cancel)?;
-            let canonical = fs::canonicalize(&item.input)?;
-            if !canonical.starts_with(&plan.input_root) {
-                bail!("영상 경로가 입력 폴더 밖으로 바뀌었습니다.");
-            }
-            notify(Event::Progress {
-                index,
-                phase: Phase::Probing,
-                fraction: None,
-            });
-            let video = probe(&canonical, &request.settings, hard_cancel)?;
-            notify(Event::Progress {
-                index,
-                phase: Phase::Sampling,
-                fraction: None,
-            });
-            let frames = sample(&video, &request.settings, hard_cancel)?;
-            if backend.is_none() {
+                check(hard_cancel)?;
                 notify(Event::Progress {
                     index,
-                    phase: Phase::Loading,
+                    phase: Phase::Probing,
                     fraction: None,
                 });
-                backend = Some(match create_backend() {
-                    Ok(value) => value,
-                    Err(e) => {
-                        report.fatal_error = Some(format!(
-                            "모델을 준비하지 못해 대기 영상을 남기고 중단합니다: {e:#}"
-                        ));
-                        return Err(e);
-                    }
+                let video = open(request, item, hard_cancel)?;
+                notify(Event::Progress {
+                    index,
+                    phase: Phase::Sampling,
+                    fraction: None,
                 });
-            }
-            notify(Event::Progress {
-                index,
-                phase: Phase::Recognizing,
-                fraction: Some(0.),
-            });
-            let result = extract_tracks(
-                &video,
-                &frames,
-                &request.tracks,
-                &request.settings,
-                backend.as_mut().unwrap().as_mut(),
-                hard_cancel,
-                |p, _| {
+                if let Some(ready) = early.take_if(|e| e.index == index) {
+                    ready.wait(hard_cancel, &enough);
+                }
+                let frames = sample(&video, &request.settings, hard_cancel)?;
+                if early.is_none() {
+                    early = Early::start(scope, request, index, &enough);
+                }
+                if backend.is_none() {
                     notify(Event::Progress {
                         index,
-                        phase: Phase::Recognizing,
-                        fraction: Some(p),
+                        phase: Phase::Loading,
+                        fraction: None,
                     });
-                },
-            );
-            let extraction = result?;
-            check(hard_cancel)?;
-            notify(Event::Progress {
-                index,
-                phase: Phase::Saving,
-                fraction: Some(1.),
-            });
-            let saved = save(
-                plan,
-                &item.output,
-                &extraction.segments,
-                request.skip_existing,
-            )?;
-            if request.settings.drop_frames {
-                // Only disk space is at stake, so the saved subtitles still count as done.
-                let _ = delete_frames(&video);
-            }
-            let translation = match translator {
-                None => None,
-                Some(client) if client.is_local() => {
-                    waiting.push((index, extraction.segments.clone()));
-                    Some(Translation::Waiting)
+                    backend = Some(match create_backend() {
+                        Ok(value) => value,
+                        Err(e) => {
+                            report.fatal_error = Some(format!(
+                                "모델을 준비하지 못해 대기 영상을 남기고 중단합니다: {e:#}"
+                            ));
+                            return Err(e);
+                        }
+                    });
                 }
-                Some(client) => Some(translate_video(
-                    request,
-                    client,
+                notify(Event::Progress {
                     index,
-                    &extraction.segments,
-                    &mut down,
+                    phase: Phase::Recognizing,
+                    fraction: Some(0.),
+                });
+                let result = extract_tracks(
+                    &video,
+                    &frames,
+                    &request.tracks,
+                    &request.settings,
+                    backend.as_mut().unwrap().as_mut(),
                     hard_cancel,
-                    &mut notify,
-                )),
-            };
-            // The file may be from before, and only its translation new.
-            Ok(if saved || translation.is_some() {
-                Outcome::Saved {
-                    segments: extraction
-                        .segments
-                        .iter()
-                        .filter(|r| !without_failures(&r.text).is_empty())
-                        .count(),
-                    seconds: start.elapsed().as_secs_f64(),
-                    skipped: extraction.skipped,
-                    doubts: extraction
-                        .segments
-                        .iter()
-                        .filter(|r| r.doubt.is_some())
-                        .map(|r| r.start)
-                        .collect(),
-                    translation,
+                    |p, _| {
+                        notify(Event::Progress {
+                            index,
+                            phase: Phase::Recognizing,
+                            fraction: Some(p),
+                        });
+                    },
+                );
+                let extraction = result?;
+                check(hard_cancel)?;
+                notify(Event::Progress {
+                    index,
+                    phase: Phase::Saving,
+                    fraction: Some(1.),
+                });
+                let saved = save(
+                    plan,
+                    &item.output,
+                    &extraction.segments,
+                    request.skip_existing,
+                )?;
+                if request.settings.drop_frames {
+                    // Only disk space is at stake, so the saved subtitles still count as done.
+                    let _ = delete_frames(&video);
                 }
-            } else {
-                Outcome::Skipped
-            })
-        })();
-        let outcome = match result {
-            Ok(value) => value,
-            Err(e) => Outcome::Failed {
-                error: format!("{e:#}"),
-            },
-        };
-        if backend.as_ref().is_some_and(|b| !b.usable()) {
-            backend = None;
+                let translation = match translator {
+                    None => None,
+                    Some(client) if client.is_local() => {
+                        waiting.push((index, extraction.segments.clone()));
+                        Some(Translation::Waiting)
+                    }
+                    Some(client) => Some(translate_video(
+                        request,
+                        client,
+                        index,
+                        &extraction.segments,
+                        &mut down,
+                        hard_cancel,
+                        &mut notify,
+                    )),
+                };
+                // The file may be from before, and only its translation new.
+                Ok(if saved || translation.is_some() {
+                    Outcome::Saved {
+                        segments: extraction
+                            .segments
+                            .iter()
+                            .filter(|r| !without_failures(&r.text).is_empty())
+                            .count(),
+                        seconds: start.elapsed().as_secs_f64(),
+                        skipped: extraction.skipped,
+                        doubts: extraction
+                            .segments
+                            .iter()
+                            .filter(|r| r.doubt.is_some())
+                            .map(|r| r.start)
+                            .collect(),
+                        translation,
+                    }
+                } else {
+                    Outcome::Skipped
+                })
+            })();
+            let outcome = match result {
+                Ok(value) => value,
+                Err(e) => Outcome::Failed {
+                    error: format!("{e:#}"),
+                },
+            };
+            if backend.as_ref().is_some_and(|b| !b.usable()) {
+                backend = None;
+            }
+            report.outcomes[index] = outcome.clone();
+            notify(Event::Finished { index, outcome });
+            if hard_cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
+            if report.fatal_error.is_some() {
+                break;
+            }
+            if stop_after_current.load(Ordering::Relaxed) {
+                report.stopped = index + 1 < plan.items.len();
+                break;
+            }
         }
-        report.outcomes[index] = outcome.clone();
-        notify(Event::Finished { index, outcome });
-        if hard_cancel.load(Ordering::Relaxed) {
-            report.cancelled = true;
-            break;
+        // Nobody will read these frames now, and they take gigabytes.
+        enough.store(true, Ordering::Relaxed);
+        let unread = early.and_then(|e| e.wait(hard_cancel, &enough));
+        if let Some(video) = unread.filter(|_| request.settings.drop_frames) {
+            let _ = delete_frames(&video);
         }
-        if report.fatal_error.is_some() {
-            break;
-        }
-        if stop_after_current.load(Ordering::Relaxed) {
-            report.stopped = index + 1 < plan.items.len();
-            break;
-        }
-    }
+    });
     if let Some(client) = translator.filter(|_| !waiting.is_empty()) {
         // The OCR model makes room for the one that translates.
         drop(backend.take());

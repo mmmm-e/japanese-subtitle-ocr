@@ -663,6 +663,8 @@ struct Studio {
     /// Those of the app itself.
     usual_fonts: egui::FontDefinitions,
     focused: bool,
+    /// When something last went on, on the clock of egui.
+    active: f64,
     theme: &'static theme::Palette,
     translate: translate_ui::TranslateUi,
     ai: ai_ui::AiUi,
@@ -819,6 +821,7 @@ impl Studio {
             own_fonts: vec![],
             usual_fonts: Default::default(),
             focused: true,
+            active: 0.,
             theme,
             translate: Default::default(),
             ai: ai_ui::AiUi::new(Default::default(), ai::Keys::Memory(Default::default())),
@@ -1818,6 +1821,7 @@ impl Studio {
             ctx.request_repaint();
         }
         self.focused = focused;
+        self.plan_next_frame(ctx);
     }
     /// Whether there are other fonts in the folder than before.
     fn read_fonts(&mut self) -> bool {
@@ -2042,7 +2046,6 @@ impl Studio {
         }
         if self.guide_open {
             guide::page(ctx, &mut self.guide_topic, &self.settings);
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
             return;
         }
         if self.batch.open {
@@ -2267,11 +2270,22 @@ impl Studio {
                 });
             }
         });
-        ctx.request_repaint_after(std::time::Duration::from_millis(if self.playing {
-            16
-        } else {
-            50
-        }));
+    }
+    /// Looks in time for what the other threads send: often while something is going on, and only
+    /// now and then once nothing has happened for a while.
+    fn plan_next_frame(&mut self, ctx: &egui::Context) {
+        const RESTLESS: f64 = 2.;
+        let (now, used) = ctx.input(|i| (i.time, !i.events.is_empty()));
+        if used || self.busy || self.diagnostic.is_some() {
+            self.active = now;
+        }
+        let watching = self.playing && !self.guide_open && !self.batch.open;
+        let pause = match now - self.active < RESTLESS {
+            _ if watching => 16,
+            true => 50,
+            false => 500,
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(pause));
     }
 }
 impl Drop for Studio {

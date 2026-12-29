@@ -237,7 +237,6 @@ impl Studio {
                 });
             }
         });
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
     pub(super) fn batch_event(&mut self, event: batch::Event) {
         if let Some(message) = self.batch.update(event) {
