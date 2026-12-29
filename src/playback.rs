@@ -544,7 +544,7 @@ impl Session {
                     }
                     Err(TryRecvError::Disconnected) => {
                         self.audio = None;
-                        self.notice=Some("Audio decoder returned no samples; playing silently. See .cache/playback.log".into());
+                        self.notice = Some("Audio decoder returned no samples; playing silently. See .cache/playback.log".into());
                     }
                 }
             }

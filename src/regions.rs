@@ -1,8 +1,124 @@
-//! Subtitle areas kept under a name, so that they need not be drawn again for every video.
-use crate::{Region, RegionTrack, SubtitleLane};
+//! The areas of a picture that subtitles are read from, and those kept under a name so that they
+//! need not be drawn again for every video.
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Region {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+impl Default for Region {
+    fn default() -> Self {
+        Self {
+            x: 0.05,
+            y: 0.72,
+            w: 0.9,
+            h: 0.24,
+        }
+    }
+}
+impl Region {
+    /// Smallest side, as a share of the picture.
+    const MIN_SIDE: f32 = 0.005;
+    /// Moved by a drag, kept inside the picture.
+    pub fn moved(self, dx: f32, dy: f32) -> Self {
+        // Not `clamp`: at an edge, rounding can turn the range inside out, which makes it panic.
+        let slide = |at: f32, size: f32| at.min(1. - size).max(0.);
+        Self {
+            x: slide(self.x + dx, self.w),
+            y: slide(self.y + dy, self.h),
+            ..self
+        }
+    }
+    /// Lower right corner dragged, kept inside the picture.
+    pub fn resized(self, dx: f32, dy: f32) -> Self {
+        let grow = |size: f32, at: f32| size.min(1. - at).max(Self::MIN_SIDE);
+        Self {
+            w: grow(self.w + dx, self.x),
+            h: grow(self.h + dy, self.y),
+            ..self
+        }
+    }
+    /// Drawn from one corner to the other.
+    pub fn between(a: (f32, f32), b: (f32, f32)) -> Self {
+        let start = |a: f32, b: f32| a.min(b).clamp(0., 1. - Self::MIN_SIDE);
+        Self {
+            x: start(a.0, b.0),
+            y: start(a.1, b.1),
+            w: (b.0 - a.0).abs().max(Self::MIN_SIDE),
+            h: (b.1 - a.1).abs().max(Self::MIN_SIDE),
+        }
+    }
+    pub fn crop(&self, img: &image::DynamicImage) -> anyhow::Result<image::DynamicImage> {
+        if ![self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|v| v.is_finite())
+            || self.w <= 0.
+            || self.h <= 0.
+        {
+            bail!("Invalid subtitle region");
+        }
+        let (w, h) = (img.width(), img.height());
+        let x = (self.x.clamp(0., 0.999) * w as f32) as u32;
+        let y = (self.y.clamp(0., 0.999) * h as f32) as u32;
+        Ok(img.crop_imm(
+            x,
+            y,
+            ((self.w * w as f32) as u32).clamp(1, w - x),
+            ((self.h * h as f32) as u32).clamp(1, h - y),
+        ))
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleLane {
+    #[default]
+    Single,
+    Left,
+    Right,
+}
+impl SubtitleLane {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "전체",
+            Self::Left => "왼쪽",
+            Self::Right => "오른쪽",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RegionTrack {
+    pub lane: SubtitleLane,
+    pub region: Region,
+}
+impl RegionTrack {
+    pub fn split() -> [Self; 2] {
+        [
+            Self {
+                lane: SubtitleLane::Left,
+                region: Region {
+                    x: 0.02,
+                    y: 0.60,
+                    w: 0.46,
+                    h: 0.38,
+                },
+            },
+            Self {
+                lane: SubtitleLane::Right,
+                region: Region {
+                    x: 0.52,
+                    y: 0.60,
+                    w: 0.46,
+                    h: 0.38,
+                },
+            },
+        ]
+    }
+}
 /// Kept apart from settings.json: areas belong to a kind of video, not to the model.
 pub const FILE: &str = "regions.json";
 

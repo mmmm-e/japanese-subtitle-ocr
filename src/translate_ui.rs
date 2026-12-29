@@ -47,7 +47,11 @@ impl Studio {
                 )
                 .clicked()
             {
-                let text = translate::export_text(&self.rows, self.translate.numbered, self.translate.marked);
+                let text = translate::export_text(
+                    &self.rows,
+                    self.translate.numbered,
+                    self.translate.marked,
+                );
                 self.status = format!(
                     "자막 {}줄을 복사했습니다. 번역한 뒤 줄 순서를 유지해 붙여넣으세요.",
                     text.lines().count()
@@ -141,8 +145,6 @@ impl Studio {
         self.table_changed();
         self.translate.input.clear();
         self.translate.open = false;
-        self.status = format!(
-            "번역문 {changed}개를 넣었습니다. 시간과 좌우 위치는 그대로입니다. 파일로 저장하거나 ‘번역 적용 되돌리기’로 취소할 수 있습니다."
-        );
+        self.status = format!("번역문 {changed}개를 넣었습니다. 시간과 좌우 위치는 그대로입니다. 파일로 저장하거나 ‘번역 적용 되돌리기’로 취소할 수 있습니다.");
     }
 }

@@ -201,11 +201,7 @@ pub fn map_text(rows: &[Segment], pasted: &str) -> Result<Vec<(usize, String)>> 
         .filter(|t| !t.is_empty())
         .collect();
     if texts.len() != targets.len() {
-        bail!(
-            "자막은 {}개인데 붙여넣은 번역은 {}줄이라 짝을 맞출 수 없습니다. 줄이 합쳐지거나 빠졌는지 확인하거나, ‘번호 붙이기’를 켜고 다시 복사해 번역하세요.",
-            targets.len(),
-            texts.len()
-        );
+        bail!("자막은 {}개인데 붙여넣은 번역은 {}줄이라 짝을 맞출 수 없습니다. 줄이 합쳐지거나 빠졌는지 확인하거나, ‘번호 붙이기’를 켜고 다시 복사해 번역하세요.", targets.len(), texts.len());
     }
     Ok(targets.into_iter().zip(texts).collect())
 }

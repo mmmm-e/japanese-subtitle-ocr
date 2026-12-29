@@ -2,6 +2,7 @@
 //! the text on the screen is checked.
 use super::{table::TEXT_WIDTH, *};
 use egui::{pos2, vec2, Event as Input, Key, Modifiers, PointerButton, Pos2};
+use japanese_subtitle_ocr::color::TextColors;
 use std::time::{Duration, Instant};
 
 #[path = "../tests/common/ai.rs"]

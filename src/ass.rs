@@ -114,9 +114,9 @@ pub fn render_with(rows: &[Segment], font: &Font, look: &Look) -> Result<String>
         (Some(_), Some(row)) => borders.of(row, None),
         _ => OUTLINE,
     });
-    let mut result=String::from("[Script Info]\nTitle: Japanese Video Subtitle OCR Studio\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
+    let mut result = String::from("[Script Info]\nTitle: Japanese Video Subtitle OCR Studio\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
     for (name, left, right) in [("Single", 60, 60), ("Left", 60, 1020), ("Right", 1020, 60)] {
-        writeln!(result,"Style: {name},{},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,{bold},0,0,0,100,100,0,0,1,{usual},1,2,{left},{right},80,1",font.family)?;
+        writeln!(result, "Style: {name},{},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,{bold},0,0,0,100,100,0,0,1,{usual},1,2,{left},{right},80,1", font.family)?;
     }
     if look.embed {
         result.extend(font.embedded());

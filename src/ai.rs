@@ -387,7 +387,10 @@ impl Client {
         let what = match status {
             _ if key || matches!(status, 401 | 403) => format!("{who}에서 API 키를 받아들이지 않았습니다. 키가 맞는지, 이 모델을 쓸 권한이 있는지 확인하세요."),
             402 => format!("{who} 잔액이 부족합니다."),
-            404 => format!("{who}에 ‘{}’ 모델이 없습니다. 모델 목록을 다시 불러와 고르세요.", self.choice.model),
+            404 => format!(
+                "{who}에 ‘{}’ 모델이 없습니다. 모델 목록을 다시 불러와 고르세요.",
+                self.choice.model
+            ),
             429 => format!("{who} 사용 한도를 넘었습니다. 잠시 뒤 다시 하거나 한도와 잔액을 확인하세요."),
             500.. => format!("{who} 서버에 문제가 있습니다. 잠시 뒤 다시 하세요."),
             _ => format!("{who}에서 요청을 거절했습니다."),
@@ -396,11 +399,11 @@ impl Client {
     }
     fn unreachable(&self, timed_out: bool) -> anyhow::Error {
         match (self.is_local(), timed_out) {
-            (true, false) => anyhow!(
-                "{} 서버에 연결하지 못했습니다. Ollama나 LM Studio의 서버가 켜져 있는지, 주소가 맞는지 확인하세요.",
-                self.base
+            (true, false) => anyhow!("{} 서버에 연결하지 못했습니다. Ollama나 LM Studio의 서버가 켜져 있는지, 주소가 맞는지 확인하세요.", self.base),
+            (_, true) => anyhow!(
+                "{}의 답을 기다리다 시간이 지났습니다.",
+                self.provider.label()
             ),
-            (_, true) => anyhow!("{}의 답을 기다리다 시간이 지났습니다.", self.provider.label()),
             _ => anyhow!(
                 "{}에 연결하지 못했습니다. 인터넷 연결을 확인하세요.",
                 self.provider.label()
@@ -479,12 +482,19 @@ impl Client {
             let mut found = match self.provider {
                 Provider::Gemini => self.gemini_models().await?,
                 Provider::OpenAi | Provider::Local => {
-                    let path = if self.is_local() { "/v1/models" } else { "/models" };
+                    let path = if self.is_local() {
+                        "/v1/models"
+                    } else {
+                        "/models"
+                    };
                     let url = format!("{}{path}", self.base);
                     let list = self.send(|| self.signed(self.http.get(&url))).await?;
                     let ids = list["data"].as_array().into_iter().flatten();
                     ids.filter_map(|m| m["id"].as_str())
-                        .map(|id| Model { id: id.into(), name: None })
+                        .map(|id| Model {
+                            id: id.into(),
+                            name: None,
+                        })
                         .collect()
                 }
             };

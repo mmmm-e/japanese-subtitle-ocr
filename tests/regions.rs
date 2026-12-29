@@ -1,4 +1,4 @@
-use japanese_subtitle_ocr::{regions::*, *};
+use japanese_subtitle_ocr::regions::*;
 
 fn whole(y: f32) -> Vec<RegionTrack> {
     vec![RegionTrack {
