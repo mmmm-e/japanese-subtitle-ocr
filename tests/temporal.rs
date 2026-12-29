@@ -43,6 +43,7 @@ fn row(start: f64, observations: u32, text: &str, crop: &Path) -> Segment {
         colors: None,
         accents: vec![],
         doubt: None,
+        original: None,
     }
 }
 fn consecutive(mut rows: Vec<Segment>) -> Vec<Segment> {

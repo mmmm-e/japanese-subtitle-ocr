@@ -133,6 +133,7 @@ fn row(start: f64, end: f64, text: &str) -> Segment {
         colors: None,
         accents: vec![],
         doubt: None,
+        original: None,
     }
 }
 #[test]

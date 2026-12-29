@@ -447,6 +447,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
+/// The key of a JSON value whatever the order of its fields. Whether serde_json sorts them itself
+/// depends on what other crates ask of it, and stored results are found by this key.
+fn sorted_key(value: &serde_json::Value) -> String {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    key(value.to_string().as_bytes())
+}
 /// A missing or damaged cache entry is None and gets rebuilt.
 fn read_cache<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
@@ -751,7 +758,7 @@ impl OcrBackend for Worker {
             self.info["model"],
             self.info["revision"],
             self.info["device"],
-            key(self.info["inference"].to_string().as_bytes())
+            sorted_key(&self.info["inference"])
         )
     }
     fn recognize(&mut self, image: &Path, c: &AtomicBool) -> Result<Recognition> {
@@ -858,6 +865,9 @@ pub struct Segment {
     /// Why this may be scenery read as text, if that was checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doubt: Option<doubt::Doubt>,
+    /// What it said before it was translated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<translate::Original>,
 }
 pub fn preprocess(img: image::DynamicImage, s: &Settings) -> image::DynamicImage {
     let mut img = img;
@@ -921,6 +931,7 @@ pub fn aggregate(
         colors: None,
         accents: Vec::new(),
         doubt: None,
+        original: None,
     });
 }
 /// A frame the model could not finish reading. Its row says so.
@@ -1291,6 +1302,9 @@ pub mod batch;
 
 pub mod translate;
 
+pub mod ai;
+pub mod ai_translate;
+
 pub mod history;
 
 pub mod color;
@@ -1299,6 +1313,18 @@ pub mod doubt;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stored_results_are_found_whatever_the_order_of_fields() {
+        // What versions up to 0.2.0 wrote, which had the fields sorted.
+        let expected = "c69465dd2e38d6f4300059e8501e93b2e35c069d1989a7164bd2fa9e0418fdd3";
+        for text in [
+            r#"{"b":{"z":1,"a":[{"y":true,"x":"글"}]},"a":2.5}"#,
+            r#"{"a":2.5,"b":{"a":[{"x":"글","y":true}],"z":1}}"#,
+        ] {
+            let value = serde_json::from_str(text).unwrap();
+            assert_eq!(sorted_key(&value), expected);
+        }
+    }
     #[test]
     fn a_missing_program_names_a_way_to_get_it() {
         let packaged = install_hint("FFmpeg", true);

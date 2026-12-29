@@ -9,12 +9,14 @@ description = "Windows desktop studio for Japanese video subtitle OCR, review, a
 anyhow = "1"
 eframe = "0.31"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "system-proxy"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 
 tempfile = "3"
+tokio = { version = "1", features = ["net", "rt", "time"] }
 ttf-parser = "0.25"
 
 [dependencies.rodio]
@@ -23,3 +25,13 @@ default-features = false
 
 [dependencies.unicode-normalization]
 version = '0.1.26'
+
+# Where API keys are kept: the Credential Manager of Windows, the keychain of macOS.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+keyring = { version = "3.6", default-features = false }

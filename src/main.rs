@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
+mod ai_ui;
 mod batch_ui;
 #[cfg(test)]
 mod gui_tests;
@@ -37,7 +38,11 @@ enum Job {
     Open(PathBuf, Settings),
     Init(Settings),
     Test(Video, f64, Region, Settings),
-    Run(Video, Vec<RegionTrack>, Settings),
+    /// With the AI that translates the result, if that is wanted.
+    Run(Video, Vec<RegionTrack>, Settings, Option<Arc<ai::Client>>),
+    /// The table, and the rows to translate anew instead of all that wait.
+    Translate(Arc<ai::Client>, Vec<Segment>, Option<Vec<usize>>),
+    Models(ai::Client),
     Export(PathBuf, Vec<Segment>, &'static Font, Look),
     Import(PathBuf),
     SaveSettings(Settings),
@@ -57,6 +62,10 @@ enum Event {
     Details(String),
     Progress(f32),
     Rows(Vec<Segment>),
+    Translating(f32),
+    /// The same rows as before with other words.
+    Translated(Vec<Segment>),
+    Models(ai::Provider, Vec<ai::Model>),
     Error(String),
     Done,
 }
@@ -70,6 +79,27 @@ fn tuned(info: &serde_json::Value) -> &'static str {
         _ => "",
     }
 }
+/// Translates a table and returns what to tell the user.
+fn translate(
+    client: &ai::Client,
+    rows: &[Segment],
+    chosen: Option<&[usize]>,
+    tx: &Sender<Event>,
+    cancel: &AtomicBool,
+) -> String {
+    let _ = tx.send(Event::Translating(0.));
+    let done = ai_translate::translate(client, rows, chosen, cancel, |p| {
+        let _ = tx.send(Event::Translating(p));
+    });
+    client.release();
+    let notice = done.notice();
+    if done.translated > 0 {
+        let _ = tx.send(Event::Translated(done.rows));
+    }
+    notice
+}
+const MODEL_LEFT: &str =
+    "번역에 그래픽카드를 쓰도록 OCR 모델을 내렸습니다. 다음 인식 요청 때 다시 준비합니다.";
 fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
     let mut worker: Option<Worker> = None;
     let mut signature = String::new();
@@ -155,6 +185,28 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                     tx.send(Event::Info("선택한 행을 합쳤습니다. 문구가 다르면 인식 후보에서 대표 문구를 고르거나 직접 수정하세요. 되돌리기도 가능합니다.".into()))?;
                     tx.send(Event::Rows(result))?;
                 }
+                Job::Translate(client, rows, chosen) => {
+                    if client.is_local() && worker.take().is_some() {
+                        tx.send(Event::Device(MODEL_LEFT.into()))?;
+                    }
+                    tx.send(Event::Info(format!("{}로 번역하는 중…", client.model())))?;
+                    let notice = translate(&client, &rows, chosen.as_deref(), &tx, &cancel);
+                    tx.send(Event::Info(notice))?;
+                }
+                Job::Models(client) => match client.models(&cancel) {
+                    Ok(found) => {
+                        tx.send(Event::Info(format!(
+                            "{}에서 모델 {}개를 불러왔습니다. ‘AI 번역’에서 고르세요.",
+                            client.provider().label(),
+                            found.len()
+                        )))?;
+                        tx.send(Event::Models(client.provider(), found))?;
+                    }
+                    Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                    Err(e) => tx.send(Event::Info(format!(
+                        "모델 목록을 불러오지 못했습니다. {e:#}"
+                    )))?,
+                },
                 Job::SaveSettings(s) => {
                     s.save(SETTINGS.as_ref())?;
                     tx.send(Event::Info(
@@ -191,7 +243,7 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                 }
                 other => {
                     let s = match &other {
-                        Job::Init(s) | Job::Test(_, _, _, s) | Job::Run(_, _, s) => s,
+                        Job::Init(s) | Job::Test(_, _, _, s) | Job::Run(_, _, s, _) => s,
                         _ => unreachable!(),
                     };
                     let sig = s.worker_signature();
@@ -245,7 +297,7 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                                 result.text, result.elapsed_ms, result.device, result.revision
                             )))?;
                         }
-                        Job::Run(v, r, s) => {
+                        Job::Run(v, r, s, translator) => {
                             tx.send(Event::Info(
                                 "검사할 프레임을 준비하는 중입니다. 취소할 수 있으며 아직 인식 진행률은 0%일 수 있습니다.".into(),
                             ))?;
@@ -285,8 +337,17 @@ fn service(rx: Receiver<Job>, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
                                     }
                                 };
                             }
+                            tx.send(Event::Rows(segments.clone()))?;
+                            if let Some(client) = translator {
+                                if client.is_local() {
+                                    worker = None;
+                                    tx.send(Event::Device(MODEL_LEFT.into()))?;
+                                }
+                                tx.send(Event::Info(format!("{done}\n번역하는 중…")))?;
+                                let notice = translate(&client, &segments, None, &tx, &cancel);
+                                done += &format!("\n{notice}");
+                            }
                             tx.send(Event::Info(done))?;
-                            tx.send(Event::Rows(segments))?;
                         }
                         _ => unreachable!(),
                     }
@@ -604,6 +665,9 @@ struct Studio {
     focused: bool,
     theme: &'static theme::Palette,
     translate: translate_ui::TranslateUi,
+    ai: ai_ui::AiUi,
+    /// What the progress is about: translating instead of reading.
+    translating: bool,
 }
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -642,6 +706,7 @@ impl Studio {
         };
         let mut app = Self::build(settings, presets, theme);
         app.look = theme::load_look();
+        app.ai = ai_ui::AiUi::new(theme::load_ai(), ai::Keys::System);
         app.keep_looks = true;
         app.usual_fonts = fonts;
         app.font_folder = FONT_FOLDER.into();
@@ -756,6 +821,8 @@ impl Studio {
             focused: true,
             theme,
             translate: Default::default(),
+            ai: ai_ui::AiUi::new(Default::default(), ai::Keys::Memory(Default::default())),
+            translating: false,
             diagnostic: None,
         };
         app.start_regions();
@@ -1019,6 +1086,8 @@ impl Studio {
                                 "{} {:.0}%",
                                 if batch {
                                     "일괄 처리"
+                                } else if self.translating {
+                                    "번역"
                                 } else {
                                     "자막 인식"
                                 },
@@ -1099,10 +1168,18 @@ impl Studio {
                     )
                     .clicked()
                 {
-                    if let Some(v) = self.video.clone() {
-                        self.rows.clear();
-                        self.progress = 0.;
-                        self.submit(Job::Run(v, self.tracks(), self.settings.clone()));
+                    match (self.video.clone(), self.ai.afterwards()) {
+                        (Some(v), Ok(ai)) => {
+                            self.rows.clear();
+                            self.progress = 0.;
+                            let settings = self.settings.clone();
+                            self.submit(Job::Run(v, self.tracks(), settings, ai));
+                        }
+                        // Better now than after the whole video was read.
+                        (_, Err(e)) => {
+                            self.status = format!("{e:#}\n번역 없이 추출하려면 ‘추출이 끝나면 바로 번역’을 끄세요.")
+                        }
+                        _ => {}
                     }
                 }
                 if ui
@@ -1159,6 +1236,7 @@ impl Studio {
             if self.show_setting_help {ui.small("자동은 CUDA가 가능하면 GPU, 아니면 CPU를 사용합니다. CPU는 느릴 수 있습니다. 위의 실제 장치 표시를 확인하세요.");}
             if ui.button("모델 준비 / GPU 확인").clicked(){self.submit(Job::Init(self.settings.clone()));}
             });
+            self.ai_card(ui);
             theme::card(ui,"검사할 장면 수",|ui| {
             egui::ComboBox::from_label("샘플링 FPS").selected_text(format!("{}FPS · 1초에 약 {}장",self.settings.fps,self.settings.fps)).show_ui(ui,|ui| {
                 for fps in [1,2,3,5] {ui.selectable_value(&mut self.settings.fps,fps,format!("{fps}FPS · 1초에 약 {fps}장"));}
@@ -1377,6 +1455,7 @@ impl Studio {
             });
         });
         ui.horizontal_wrapped(|ui| {
+            self.ai_button(ui);
             if ui
                 .add_enabled(any, egui::Button::new("번역문 한 번에 넣기"))
                 .on_hover_text("자막 글자만 복사해 번역한 뒤 붙여넣으면 짝이 맞는 자막에 한 번에 들어갑니다. 시간과 좌우 위치는 바뀌지 않습니다.")
@@ -1841,7 +1920,20 @@ impl Studio {
                         "작업을 완료하지 못했습니다. 아래 오류·진단 원문에서 원인을 확인하세요."
                             .into();
                 }
-                Event::Progress(p) => self.progress = p,
+                Event::Progress(p) => {
+                    self.progress = p;
+                    self.translating = false;
+                }
+                Event::Translating(p) => {
+                    self.progress = p;
+                    self.translating = true;
+                }
+                Event::Translated(rows) => {
+                    let before = std::mem::replace(&mut self.rows, rows);
+                    self.history.replaced("AI 번역", before);
+                    self.table_changed();
+                }
+                Event::Models(of, models) => self.ai.set_models(of, models),
                 Event::Rows(rows) => {
                     if let Some((what, before)) = self.pending_undo.take() {
                         self.history.replaced(what, before);
@@ -2187,6 +2279,7 @@ impl Drop for Studio {
         // Threads end with the program, but FFmpeg and the model would go on without it. So the
         // thread that started them gets a moment to stop them.
         const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+        self.keep_ai();
         self.cancel.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Job::Quit);
         let start = std::time::Instant::now();

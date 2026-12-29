@@ -23,6 +23,7 @@ fn rows(texts: &[&str]) -> Vec<Segment> {
             colors: None,
             accents: vec![],
             doubt: None,
+            original: None,
         })
         .collect()
 }

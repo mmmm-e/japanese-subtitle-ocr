@@ -2,7 +2,7 @@
 //! colour for a role the field is NONE and a shade is derived from its background.
 //! Text is nudged lighter or darker only when the published pair is too faint to read.
 use super::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextStyle};
-use japanese_subtitle_ocr::font::Look;
+use japanese_subtitle_ocr::{ai::Config, font::Look};
 use serde_json::Value;
 use std::path::Path;
 
@@ -29,6 +29,16 @@ pub fn load_look() -> Look {
 }
 pub fn save_look(look: &Look) -> std::io::Result<()> {
     store(FILE.as_ref(), "subtitles", serde_json::to_value(look)?)
+}
+pub fn load_ai() -> Config {
+    let config = stored(FILE.as_ref(), "translation");
+    config
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+/// Never holds a key, see `ai::Keys`.
+pub fn save_ai(config: &Config) -> std::io::Result<()> {
+    store(FILE.as_ref(), "translation", serde_json::to_value(config)?)
 }
 /// WCAG AA for normal text.
 const READABLE: f32 = 4.5;

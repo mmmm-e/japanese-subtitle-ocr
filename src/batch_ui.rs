@@ -1,5 +1,5 @@
 use super::{egui, Job, Studio};
-use japanese_subtitle_ocr::{batch, model_label};
+use japanese_subtitle_ocr::{ai, batch, model_label};
 use std::{
     path::PathBuf,
     sync::{
@@ -80,7 +80,10 @@ impl BatchUi {
         if self.outcomes.is_empty() {
             0.
         } else {
-            self.complete_count() as f32 / self.outcomes.len() as f32
+            // Read, but still to be translated.
+            let waits = |o: &&batch::Outcome| o.translation() == Some(&batch::Translation::Waiting);
+            let half = self.outcomes.iter().filter(waits).count() as f32 / 2.;
+            (self.complete_count() as f32 - half) / self.outcomes.len() as f32
         }
     }
     pub fn update(&mut self, event: batch::Event) -> Option<String> {
@@ -116,6 +119,12 @@ impl BatchUi {
                     self.elapsed = start.elapsed().as_secs_f64();
                 }
                 let message=format!("일괄 추출 {}: 저장 {}개 / 건너뜀 {}개 / 실패 {}개 / 대기 {}개. 출력 폴더에서 자막을 확인하세요.",if report.fatal_error.is_some(){"모델 오류로 중단"}else if report.stopped{"중지 완료"}else if report.cancelled{"중단됨"}else{"완료"},report.saved(),report.skipped(),report.failed(),report.outcomes.iter().filter(|s|matches!(s,batch::Outcome::Pending)).count());
+                let message = match report.translations() {
+                    (0, 0, 0) => message,
+                    (saved, failed, waiting) => format!(
+                        "{message}\n번역: 저장 {saved}개 / 실패 {failed}개 / 대기 {waiting}개."
+                    ),
+                };
                 self.outcomes = report.outcomes;
                 return Some(if let Some(error) = report.fatal_error {
                     format!("{message}\n{error}")
@@ -179,18 +188,21 @@ impl Studio {
             if self.dual_regions&&self.batch.format!=batch::Format::Ass{ui.colored_label(ui.visuals().warn_fg_color,"좌우 배치를 유지하려면 ASS를 선택하세요.");}
             ui.horizontal_wrapped(|ui|{
                 let can_start=!self.busy&&(self.video.is_some()||self.presets.current().is_some())&&self.batch.plan.as_ref().is_some_and(|p|!p.items.is_empty());
-                if ui.add_enabled(can_start,self.theme.primary("일괄 추출 시작")).clicked(){
+                if ui.add_enabled(can_start,self.theme.primary("일괄 추출 시작")).clicked(){match self.ai.afterwards() {
+                Err(e)=>self.status=format!("{e:#}\n번역 없이 추출하려면 ‘추출이 끝나면 바로 번역’을 끄세요."),
+                Ok(translate)=>{
                     self.stop_playback();self.batch.stop.store(false,Ordering::Relaxed);self.batch.active=true;self.batch.current=None;self.batch.phase=None;self.batch.fraction=None;self.batch.started=Some(Instant::now());self.batch.elapsed=0.;self.batch.close_when_done=false;
                     let plan=self.batch.plan.clone().unwrap();self.batch.outcomes=vec![batch::Outcome::Pending;plan.items.len()];
-                    let request=batch::Request{plan,settings:self.settings.clone(),tracks:self.tracks(),skip_existing:self.batch.skip_existing};
+                    let request=batch::Request{plan,settings:self.settings.clone(),tracks:self.tracks(),skip_existing:self.batch.skip_existing,translate};
                     self.submit(Job::Batch(Box::new(request),self.batch.stop.clone()));self.progress=0.;
-                }
+                }}}
                 if self.batch.active {
                     if ui.add_enabled(!self.batch.stop.load(Ordering::Relaxed),egui::Button::new("현재 영상 완료 후 중지")).clicked(){self.batch.stop.store(true,Ordering::Relaxed);}
                     if self.batch.stop.load(Ordering::Relaxed){ui.colored_label(ui.visuals().warn_fg_color,"중지 예약됨 · 현재 영상의 자막 저장 후 다음 영상으로 넘어가지 않습니다.");}
                 }
                 ui.label(format!("{} / {}FPS",model_label(&self.settings.model),self.settings.fps));
             });
+            if self.ai.config.auto{ui.small(format!("추출한 자막을 {}로 번역해 ‘영상이름.ko.{}’로 함께 저장합니다.{}",self.ai.label(),self.batch.format.extension(),if self.ai.config.provider==ai::Provider::Local{" 번역은 모든 영상을 읽은 뒤에 시작합니다."}else{""}));}
             let total=self.batch.outcomes.len();let completed=self.batch.complete_count();
             let saved=self.batch.outcomes.iter().filter(|s|matches!(s,batch::Outcome::Saved{..})).count();
             let skipped=self.batch.outcomes.iter().filter(|s|matches!(s,batch::Outcome::Skipped)).count();
@@ -218,7 +230,7 @@ impl Studio {
                             ui.add_sized([240.,24.],egui::Label::new(input.display().to_string()).truncate()).on_hover_text(item.input.display().to_string());
                             ui.label("→");ui.add_sized([240.,24.],egui::Label::new(output.display().to_string()).truncate()).on_hover_text(item.output.display().to_string());
                             let text=if self.batch.current==Some(index){"처리 중".into()}else{state.label()};
-                            let label=ui.colored_label(match state{batch::Outcome::Failed{..}=>ui.visuals().error_fg_color,batch::Outcome::Saved{skipped,..} if !skipped.is_empty()=>ui.visuals().warn_fg_color,batch::Outcome::Pending=>self.theme.muted(),_=>self.theme.good()},text);
+                            let label=ui.colored_label(match state{batch::Outcome::Failed{..}=>ui.visuals().error_fg_color,batch::Outcome::Saved{skipped,translation,..} if !skipped.is_empty()||matches!(translation,Some(batch::Translation::Failed{..}))=>ui.visuals().warn_fg_color,batch::Outcome::Pending=>self.theme.muted(),_=>self.theme.good()},text);
                             if let Some(detail)=state.detail(){label.on_hover_text(detail);}
                         });
                     }
@@ -269,10 +281,16 @@ mod tests {
                 seconds: 1.,
                 skipped: vec![],
                 doubts: vec![],
+                translation: None,
             },
         });
         assert_eq!(ui.complete_count(), 1);
         assert_eq!(ui.progress(), 0.5);
+        // Half done while it still waits for its translation.
+        if let batch::Outcome::Saved { translation, .. } = &mut ui.outcomes[0] {
+            *translation = Some(batch::Translation::Waiting);
+        }
+        assert_eq!(ui.progress(), 0.25);
         assert!(ui.active, "wait for queue completion before closing");
     }
 }

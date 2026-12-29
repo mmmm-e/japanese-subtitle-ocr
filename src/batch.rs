@@ -1,6 +1,6 @@
 use crate::{
-    check, delete_frames, export, extract_tracks, key, probe, sample, skipped_notice,
-    without_failures, OcrBackend, RegionTrack, Settings, SkippedFrame,
+    ai, ai_translate, check, delete_frames, export, extract_tracks, key, probe, sample,
+    skipped_notice, without_failures, OcrBackend, RegionTrack, Settings, SkippedFrame,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 
@@ -89,6 +92,8 @@ pub struct Request {
     pub settings: Settings,
     pub tracks: Vec<RegionTrack>,
     pub skip_existing: bool,
+    /// Also saves a translation of each file.
+    pub translate: Option<Arc<ai::Client>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -97,6 +102,7 @@ pub enum Phase {
     Loading,
     Recognizing,
     Saving,
+    Translating,
 }
 impl Phase {
     pub fn label(self) -> &'static str {
@@ -106,8 +112,23 @@ impl Phase {
             Self::Loading => "OCR 모델 준비",
             Self::Recognizing => "자막 인식",
             Self::Saving => "자막 저장",
+            Self::Translating => "번역",
         }
     }
+}
+/// What became of the translation of a saved file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Translation {
+    /// Comes after all videos were read, when the graphics card is free.
+    Waiting,
+    /// `left` subtitles are still Japanese in it.
+    Saved {
+        left: usize,
+    },
+    Failed {
+        error: String,
+    },
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -123,6 +144,8 @@ pub enum Outcome {
         /// Start times of subtitles that may be scenery read as text, if that was checked.
         #[serde(default)]
         doubts: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        translation: Option<Translation>,
     },
     Skipped,
     Failed {
@@ -130,6 +153,17 @@ pub enum Outcome {
     },
 }
 impl Outcome {
+    pub fn translation(&self) -> Option<&Translation> {
+        match self {
+            Self::Saved { translation, .. } => translation.as_ref(),
+            _ => None,
+        }
+    }
+    fn set_translation(&mut self, new: Translation) {
+        if let Self::Saved { translation, .. } = self {
+            *translation = Some(new);
+        }
+    }
     pub fn label(&self) -> String {
         match self {
             Self::Pending => "대기".into(),
@@ -138,6 +172,7 @@ impl Outcome {
                 seconds,
                 skipped,
                 doubts,
+                translation,
             } => {
                 let mut label = format!("저장 완료 · {segments}개 · {seconds:.1}초");
                 if !skipped.is_empty() {
@@ -145,6 +180,13 @@ impl Outcome {
                 }
                 if !doubts.is_empty() {
                     label += &format!(" · 배경 의심 {}개", doubts.len());
+                }
+                match translation {
+                    None => {}
+                    Some(Translation::Waiting) => label += " · 번역 대기",
+                    Some(Translation::Saved { left: 0 }) => label += " · 번역 완료",
+                    Some(Translation::Saved { left }) => label += &format!(" · 번역 {left}개 빠짐"),
+                    Some(Translation::Failed { .. }) => label += " · 번역 실패",
                 }
                 label
             }
@@ -157,7 +199,10 @@ impl Outcome {
         match self {
             Self::Failed { error } => Some(error.clone()),
             Self::Saved {
-                skipped, doubts, ..
+                skipped,
+                doubts,
+                translation,
+                ..
             } => {
                 let mut parts = Vec::new();
                 if !skipped.is_empty() {
@@ -175,6 +220,17 @@ impl Outcome {
                         shown.collect::<Vec<_>>().join(" / "),
                         if more > 0 { format!(" 외 {more}개") } else { String::new() }
                     ));
+                }
+                const AGAIN: &str = "원문 자막은 저장했습니다. ‘이미 있는 자막은 건너뛰기’를 켠 채 다시 시작하면 번역이 없는 영상만 다시 합니다. 읽어 둔 글자를 다시 쓰므로 처음보다 빠릅니다.";
+                match translation {
+                    Some(Translation::Waiting) => parts.push(format!("아직 번역하지 않았습니다. {AGAIN}")),
+                    Some(Translation::Failed { error }) => {
+                        parts.push(format!("번역하지 못했습니다. {error}\n{AGAIN}"))
+                    }
+                    Some(Translation::Saved { left }) if *left > 0 => parts.push(format!(
+                        "AI가 번역을 돌려주지 않은 자막 {left}개는 번역 파일에 원문으로 남아 있습니다."
+                    )),
+                    _ => {}
                 }
                 (!parts.is_empty()).then(|| parts.join("\n\n"))
             }
@@ -203,6 +259,18 @@ impl Report {
             .iter()
             .filter(|s| matches!(s, Outcome::Skipped))
             .count()
+    }
+    /// Translations that were saved, failed and still wait.
+    pub fn translations(&self) -> (usize, usize, usize) {
+        let mut count = (0, 0, 0);
+        for translation in self.outcomes.iter().filter_map(Outcome::translation) {
+            match translation {
+                Translation::Saved { .. } => count.0 += 1,
+                Translation::Failed { .. } => count.1 += 1,
+                Translation::Waiting => count.2 += 1,
+            }
+        }
+        count
     }
     pub fn failed(&self) -> usize {
         self.outcomes
@@ -391,6 +459,60 @@ fn save(plan: &Plan, path: &Path, rows: &[crate::Segment], skip_existing: bool) 
         Ok(true)
     }
 }
+/// Where the translation of an output goes: `name.ko.ass`, which players open with `name.mp4`.
+fn translated_output(plan: &Plan, output: &Path) -> PathBuf {
+    let extension = plan.format.extension();
+    let path = output.with_extension(format!("ko.{extension}"));
+    let taken = |i: &Item| path_key(&i.output) == path_key(&path);
+    if plan.items.iter().any(taken) {
+        // A video that is itself called `name.ko.mp4`.
+        return output.with_extension(format!("translated.ko.{extension}"));
+    }
+    path
+}
+/// Translates the subtitles of one video and saves them next to the original.
+fn translate_video(
+    request: &Request,
+    client: &ai::Client,
+    index: usize,
+    rows: &[crate::Segment],
+    down: &mut Option<String>,
+    cancel: &AtomicBool,
+    notify: &mut impl FnMut(Event),
+) -> Translation {
+    if let Some(error) = down {
+        return Translation::Failed {
+            error: error.clone(),
+        };
+    }
+    let mut progress = |fraction| {
+        notify(Event::Progress {
+            index,
+            phase: Phase::Translating,
+            fraction: Some(fraction),
+        })
+    };
+    progress(0.);
+    let done = ai_translate::translate(client, rows, None, cancel, progress);
+    if done.error.is_some() && cancel.load(Ordering::Relaxed) {
+        return Translation::Waiting;
+    }
+    if let Some(e) = done.error {
+        let error = format!("{e:#}");
+        if done.down {
+            *down = Some(error.clone());
+        }
+        return Translation::Failed { error };
+    }
+    let plan = &request.plan;
+    let path = translated_output(plan, &plan.items[index].output);
+    match save(plan, &path, &done.rows, request.skip_existing) {
+        Ok(_) => Translation::Saved { left: done.left },
+        Err(e) => Translation::Failed {
+            error: format!("{e:#}"),
+        },
+    }
+}
 /// The graceful flag is read only between videos, never passed to FFmpeg/OCR.
 /// The separate hard flag is reserved for shutdown/crash handling and tests.
 pub fn run(
@@ -408,6 +530,11 @@ pub fn run(
         bail!("출력 폴더 위치가 바뀌었습니다. 폴더를 다시 검색하세요.");
     }
     let mut backend: Option<Box<dyn OcrBackend>> = None;
+    let translator = request.translate.as_deref();
+    // Read but not translated yet, because the AI needs the same graphics card.
+    let mut waiting: Vec<(usize, Vec<crate::Segment>)> = Vec::new();
+    // Why there is no point in asking the AI any more.
+    let mut down = None;
     let mut report = Report {
         plan: plan.clone(),
         outcomes: vec![Outcome::Pending; plan.items.len()],
@@ -432,7 +559,9 @@ pub fn run(
                 if !fs::metadata(&item.output)?.is_file() {
                     bail!("출력 자막 경로에 파일 대신 폴더가 있습니다.");
                 }
-                return Ok(Outcome::Skipped);
+                if translator.is_none() || translated_output(plan, &item.output).try_exists()? {
+                    return Ok(Outcome::Skipped);
+                }
             }
             check(hard_cancel)?;
             let canonical = fs::canonicalize(&item.input)?;
@@ -504,7 +633,24 @@ pub fn run(
                 // Only disk space is at stake, so the saved subtitles still count as done.
                 let _ = delete_frames(&video);
             }
-            Ok(if saved {
+            let translation = match translator {
+                None => None,
+                Some(client) if client.is_local() => {
+                    waiting.push((index, extraction.segments.clone()));
+                    Some(Translation::Waiting)
+                }
+                Some(client) => Some(translate_video(
+                    request,
+                    client,
+                    index,
+                    &extraction.segments,
+                    &mut down,
+                    hard_cancel,
+                    &mut notify,
+                )),
+            };
+            // The file may be from before, and only its translation new.
+            Ok(if saved || translation.is_some() {
                 Outcome::Saved {
                     segments: extraction
                         .segments
@@ -519,6 +665,7 @@ pub fn run(
                         .filter(|r| r.doubt.is_some())
                         .map(|r| r.start)
                         .collect(),
+                    translation,
                 }
             } else {
                 Outcome::Skipped
@@ -546,6 +693,37 @@ pub fn run(
             report.stopped = index + 1 < plan.items.len();
             break;
         }
+    }
+    if let Some(client) = translator.filter(|_| !waiting.is_empty()) {
+        // The OCR model makes room for the one that translates.
+        drop(backend.take());
+        for (index, rows) in waiting {
+            if hard_cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
+            if stop_after_current.load(Ordering::Relaxed) {
+                report.stopped = true;
+                break;
+            }
+            let translation = translate_video(
+                request,
+                client,
+                index,
+                &rows,
+                &mut down,
+                hard_cancel,
+                &mut notify,
+            );
+            let outcome = &mut report.outcomes[index];
+            outcome.set_translation(translation);
+            notify(Event::Finished {
+                index,
+                outcome: outcome.clone(),
+            });
+        }
+        report.cancelled |= hard_cancel.load(Ordering::Relaxed);
+        client.release();
     }
     notify(Event::Complete(report.clone()));
     Ok(report)

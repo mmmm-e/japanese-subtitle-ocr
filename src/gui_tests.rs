@@ -4,6 +4,9 @@ use super::{table::TEXT_WIDTH, *};
 use egui::{pos2, vec2, Event as Input, Key, Modifiers, PointerButton, Pos2};
 use std::time::{Duration, Instant};
 
+#[path = "../tests/common/ai.rs"]
+mod fake;
+
 struct Gui {
     ctx: egui::Context,
     app: Studio,
@@ -910,4 +913,99 @@ fn every_model_can_be_chosen_with_the_settings_it_has() {
             gui.press(next);
         }
     }
+}
+#[test]
+fn an_extraction_goes_straight_on_to_its_translation() {
+    let server = fake::Fake::new(|n, asked| match asked.line.as_str() {
+        "GET /v1/models" => fake::ok(serde_json::json!({
+            "data": [{ "id": "klein:4b" }, { "id": "gross:9b" }]
+        })),
+        "POST /v1/chat/completions" => {
+            let question = asked.body["messages"][1]["content"].as_str().unwrap();
+            let lines = question.split_once("Translate:\n").unwrap().1.lines();
+            let lines = lines.map(|l| format!("{} 번역 {n}", l.split_once(' ').unwrap().0));
+            let text = lines.collect::<Vec<_>>().join("\n");
+            fake::ok(serde_json::json!({ "choices": [{ "message": { "content": text } }] }))
+        }
+        _ => fake::ok(serde_json::Value::Null),
+    });
+    let mut gui = Gui::new();
+    gui.size = vec2(1500., 1400.);
+    gui.app.settings.worker = "tests/fake_worker.py".into();
+    gui.app.settings.python = "python".into();
+    gui.app.settings.model = "mock-japanese".into();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("번역할 영상.mp4");
+    std::fs::copy(OTHER, &path).unwrap();
+    gui.open(path.to_str().unwrap());
+    gui.app.ai.config.auto = true;
+    // Without a key the extraction does not even begin.
+    gui.press("영상 전체 자막 추출");
+    assert!(!gui.app.busy && gui.app.rows.is_empty());
+    assert!(gui.app.status.contains("API 키"), "{}", gui.app.status);
+    gui.app.ai.config.provider = ai::Provider::Local;
+    gui.app.ai.config.server = server.url.clone();
+    gui.press("영상 전체 자막 추출");
+    assert!(
+        gui.app.status.contains("모델을 고르지"),
+        "{}",
+        gui.app.status
+    );
+    // The models come from the server and are picked from the list.
+    gui.rest(1);
+    gui.press("목록 불러오기");
+    gui.wait("models", |a| !a.busy);
+    gui.press("모델 고르기");
+    gui.rest(1);
+    gui.press("gross:9b");
+    assert_eq!(gui.app.ai.config.choice().model, "gross:9b");
+    gui.press("영상 전체 자막 추출");
+    gui.wait("translated", |a| !a.busy);
+    assert!(!gui.app.rows.is_empty());
+    assert!(
+        gui.texts().iter().all(|t| t.starts_with("번역 ")),
+        "{:?}",
+        gui.texts()
+    );
+    let status = gui.app.status.clone();
+    assert!(
+        status.contains("추출 완료") && status.contains("번역했습니다"),
+        "{status}"
+    );
+    // It can be taken back, and then done again by hand.
+    gui.press("AI 번역 되돌리기");
+    assert!(!gui.texts().iter().any(|t| t.contains("번역")));
+    let count = gui.app.rows.len();
+    gui.press(&format!("AI로 번역 ({count})"));
+    gui.wait("translated again", |a| !a.busy);
+    assert!(gui.texts().iter().all(|t| t.starts_with("번역 ")));
+    // A selected row is translated anew, the others stay.
+    let before: Vec<String> = gui.texts().iter().map(|t| t.to_string()).collect();
+    gui.app.selected_rows.insert(0);
+    gui.rest(1);
+    gui.press("선택한 1개 AI로 번역");
+    gui.wait("one row", |a| !a.busy);
+    assert_ne!(gui.texts()[0], before[0]);
+    assert_eq!(gui.texts()[1..], before[1..]);
+}
+#[test]
+fn a_key_is_never_shown_and_can_be_removed() {
+    const OPENAI: ai::Provider = ai::Provider::OpenAi;
+    let mut gui = Gui::new();
+    gui.size = vec2(1500., 1400.);
+    gui.rest(2);
+    gui.press("API 키 붙여넣기");
+    gui.frame(vec![Input::Text("sk-geheim".into())]);
+    gui.rest(1);
+    assert!(gui.seen("API 키 붙여넣기").is_none() && gui.seen("sk-geheim").is_none());
+    // Saving it here would ask the real service for its models.
+    let keys = ai::Keys::Memory(Default::default());
+    keys.set(OPENAI, "sk-geheim").unwrap();
+    gui.app.ai = ai_ui::AiUi::new(Default::default(), keys);
+    gui.rest(2);
+    gui.find("API 키 저장됨");
+    gui.press("키 지우기");
+    assert_eq!(gui.app.ai.keys.get(OPENAI).unwrap(), None);
+    gui.rest(1);
+    gui.find("API 키 붙여넣기");
 }

@@ -209,6 +209,11 @@ fn combine(rows: &[Segment], kind: &str) -> Segment {
         .map(|r| r.accents.clone());
     result.accents = accents.unwrap_or_default();
     result.accents.retain(|a| result.text.contains(&a.text));
+    // Only what the chosen wording was translated from.
+    result.original = rows
+        .iter()
+        .find(|r| r.text == result.text)
+        .and_then(|r| r.original.clone());
     result.merge_kind = Some(kind.into());
     result
 }

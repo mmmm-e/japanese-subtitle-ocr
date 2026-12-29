@@ -7,6 +7,7 @@ import time
 count = 0
 model = "mock"
 inference = {}
+sys.stdin.reconfigure(encoding="utf-8")
 for line in sys.stdin:
     req = json.loads(line)
     op = req['op']
@@ -33,5 +34,7 @@ for line in sys.stdin:
         if name == 'bad_id':
             req['id'] += 1
         count += 1
-        result.update(text=str(count),elapsed_ms=1,confidence=None)
+        # Only Japanese is translated.
+        text = f'字幕{count}' if model == 'mock-japanese' else str(count)
+        result.update(text=text,elapsed_ms=1,confidence=None)
     print(json.dumps({'id':req['id'],'ok':True,'result':result}),flush=True)

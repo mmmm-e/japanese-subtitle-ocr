@@ -93,6 +93,7 @@ fn row(start: f64, end: f64) -> Segment {
         colors: None,
         accents: vec![],
         doubt: None,
+        original: None,
     }
 }
 #[test]
@@ -610,6 +611,7 @@ fn the_check_is_off_unless_asked_for() -> anyhow::Result<()> {
         seconds: 1.,
         skipped: vec![],
         doubts: vec![61.5],
+        translation: None,
     };
     assert!(saved.label().contains("배경 의심 1개"));
     assert!(saved.detail().unwrap().contains("00:01:01"));

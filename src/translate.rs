@@ -5,6 +5,7 @@ use crate::{
     temporal, without_failures, Segment,
 };
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 /// A line break inside one subtitle, written the way ASS does. Each subtitle must stay on
@@ -21,12 +22,12 @@ fn join_lines<'a>(lines: impl Iterator<Item = &'a str>, separator: &str) -> Stri
 fn encode(text: &str) -> String {
     join_lines(text.lines(), BREAK)
 }
-fn decode(line: &str) -> String {
+pub(crate) fn decode(line: &str) -> String {
     let line = line.replace("\\n", BREAK).replace("＼N", BREAK);
     join_lines(line.split(BREAK), "\n")
 }
 /// Reads `[12] text`, including the fullwidth forms translators tend to produce.
-fn numbered(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn numbered(line: &str) -> Option<(usize, &str)> {
     let rest = line.strip_prefix(['[', '［', '【'])?;
     let (digits, text) = rest.split_once([']', '］', '】'])?;
     let digits: String = digits
@@ -108,8 +109,33 @@ pub fn plain(line: &str, row: &Segment) -> String {
     unmark(line, row.accents.len()).0
 }
 /// Whether there is anything to translate.
-fn has_text(row: &Segment) -> bool {
+pub(crate) fn has_text(row: &Segment) -> bool {
     !encode(&without_failures(&row.text)).is_empty()
+}
+/// A subtitle before its translation, so that it can be translated again from there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Original {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accents: Vec<Accent>,
+}
+/// The wording to translate, on one line and with marks.
+pub(crate) fn source(row: &Segment) -> String {
+    encode(&mark(row))
+}
+pub fn is_translated(row: &Segment) -> bool {
+    row.original.as_ref().is_some_and(|o| o.text != row.text)
+}
+/// Puts back what a row said before it was translated. The translation stays a candidate.
+pub(crate) fn restore(row: &mut Segment) {
+    if !is_translated(row) {
+        return;
+    }
+    if let Some(original) = row.original.take() {
+        let translation = std::mem::replace(&mut row.text, original.text);
+        row.accents = original.accents;
+        temporal::keep_candidate(row, &translation);
+    }
 }
 /// One line per subtitle in table order. Rows without text are left out. Marks keep the
 /// colours of emphasised words with their translation.
@@ -118,7 +144,7 @@ pub fn export_text(rows: &[Segment], with_numbers: bool, with_marks: bool) -> St
         .enumerate()
         .filter(|(_, row)| has_text(row))
         .map(|(i, row)| match with_marks {
-            true => (i + 1, encode(&mark(row))),
+            true => (i + 1, source(row)),
             false => (i + 1, encode(&row.text)),
         })
         .map(|(n, line)| {
@@ -227,6 +253,12 @@ pub fn apply(rows: &mut [Segment], mapped: &[(usize, String)]) -> usize {
         let row = &mut rows[*index];
         let (text, words) = unmark(text, row.accents.len());
         if row.text != text {
+            if !is_translated(row) {
+                row.original = Some(Original {
+                    text: row.text.clone(),
+                    accents: row.accents.clone(),
+                });
+            }
             let mut accents = Vec::new();
             for (i, old) in row.accents.iter().enumerate() {
                 let of = words.iter().filter(|w| w.0 == i + 1);

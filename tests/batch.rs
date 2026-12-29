@@ -10,6 +10,9 @@ use std::{
     },
     time::Duration,
 };
+#[path = "common/ai.rs"]
+mod fake;
+use fake::{ok, translator, Fake};
 fn tree() -> anyhow::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
     let t = tempfile::tempdir()?;
     let input = t.path().join("영상 空白");
@@ -41,6 +44,7 @@ fn request(plan: Plan, skip_existing: bool) -> Request {
     Request {
         plan,
         skip_existing,
+        translate: None,
         settings: Settings {
             fps: 2,
             ..Default::default()
@@ -486,6 +490,199 @@ fn finished_videos_give_their_frames_back_unless_told_otherwise() -> anyhow::Res
         assert_eq!(go(false)?.saved(), 1);
         assert_eq!(frames()?, !drop_frames, "saved");
         assert!(output.join("01.srt").exists());
+    }
+    Ok(())
+}
+/// Two videos, and an AI at the address of the fake server.
+fn to_translate(
+    input: &Path,
+    output: &Path,
+    provider: ai::Provider,
+    fake: &Fake,
+) -> anyhow::Result<Request> {
+    source(&input.join("01.mp4"))?;
+    // Its own name looks like the translation of the first.
+    fs::copy(input.join("01.mp4"), input.join("01.ko.mp4"))?;
+    let mut config = ai::Config {
+        provider,
+        ..Default::default()
+    };
+    config.choice_mut().model = "m".into();
+    let client = ai::Client::new(&config, Some("k".into()))?;
+    let plan = scan(input, output, Format::Srt, &AtomicBool::new(false))?;
+    Ok(Request {
+        translate: Some(Arc::new(client.at(&fake.url))),
+        ..request(plan, true)
+    })
+}
+fn translations(report: &Report) -> Vec<Option<Translation>> {
+    let all = report.outcomes.iter();
+    all.map(|o| o.translation().cloned()).collect()
+}
+#[test]
+fn each_video_is_translated_into_a_file_of_its_own() -> anyhow::Result<()> {
+    for provider in [ai::Provider::Gemini, ai::Provider::Local] {
+        let (_temp, input, output) = tree()?;
+        let fake = translator();
+        let req = to_translate(&input, &output, provider, &fake)?;
+        let (hard, stop) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let calls = Rc::new(Cell::new(0));
+        let mut order = vec![];
+        let go = |order: &mut Vec<(usize, bool)>| {
+            run(
+                &req,
+                &hard,
+                &stop,
+                || {
+                    Ok(mock(
+                        calls.clone(),
+                        stop.clone(),
+                        hard.clone(),
+                        false,
+                        false,
+                    ))
+                },
+                |event| {
+                    if let Event::Progress { index, phase, .. } = event {
+                        let step = (index, phase == Phase::Translating);
+                        if order.last() != Some(&step) {
+                            order.push(step);
+                        }
+                    }
+                },
+            )
+        };
+        let report = go(&mut order)?;
+        assert_eq!(report.translations(), (2, 0, 0), "{:?}", report.outcomes);
+        // At home the two models take turns, so all videos are read first.
+        let expected = match provider {
+            ai::Provider::Local => [(0, false), (1, false), (0, true), (1, true)],
+            _ => [(0, false), (0, true), (1, false), (1, true)],
+        };
+        assert_eq!(order, expected);
+        let read = |name: &str| fs::read_to_string(output.join(name)).unwrap();
+        for (original, translated) in [
+            ("01.srt", "01.translated.ko.srt"),
+            ("01.ko.srt", "01.ko.ko.srt"),
+        ] {
+            assert!(read(original).contains("今日は楽しかった！"));
+            assert!(read(translated).contains("번역 "), "{}", read(translated));
+            assert!(!read(translated).contains("今日"));
+            let times = |text: String| text.lines().nth(1).unwrap().to_string();
+            assert_eq!(times(read(original)), times(read(translated)));
+        }
+        // Everything is there now. A translation that is missing is made up for.
+        let asked = fake.asked().len();
+        let report = go(&mut vec![])?;
+        assert_eq!((report.skipped(), fake.asked().len()), (2, asked));
+        fs::remove_file(output.join("01.ko.ko.srt"))?;
+        fs::write(output.join("01.ko.srt"), "직접 고친 원문")?;
+        let report = go(&mut vec![])?;
+        assert_eq!((report.skipped(), report.translations()), (1, (1, 0, 0)));
+        assert!(read("01.ko.ko.srt").contains("번역 "));
+        assert_eq!(read("01.ko.srt"), "직접 고친 원문");
+    }
+    Ok(())
+}
+#[test]
+fn a_failed_translation_keeps_the_original_and_is_not_tried_for_every_video() -> anyhow::Result<()>
+{
+    let (_temp, input, output) = tree()?;
+    let fake = Fake::new(|_, _| {
+        let (_, extra, body) = ok(serde_json::json!({"error": {"message": "bad key"}}));
+        (401, extra, body)
+    });
+    let req = to_translate(&input, &output, ai::Provider::OpenAi, &fake)?;
+    let (hard, stop) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let calls = Rc::new(Cell::new(0));
+    let backend = || {
+        Ok(mock(
+            calls.clone(),
+            stop.clone(),
+            hard.clone(),
+            false,
+            false,
+        ))
+    };
+    let report = run(&req, &hard, &stop, backend, |_| {})?;
+    assert_eq!((report.saved(), report.translations()), (2, (0, 2, 0)));
+    assert_eq!(fake.asked().len(), 1);
+    assert!(output.join("01.srt").exists() && output.join("01.ko.srt").exists());
+    assert_eq!(fs::read_dir(&output)?.count(), 2);
+    let outcome = &report.outcomes[1];
+    assert!(outcome.label().ends_with("번역 실패"));
+    assert!(outcome.detail().unwrap().contains("API 키"));
+    assert!(!serde_json::to_string(&report)?.contains("\"k\""));
+    Ok(())
+}
+#[test]
+fn stopping_leaves_the_translations_at_home_for_the_next_time() -> anyhow::Result<()> {
+    let (_temp, input, output) = tree()?;
+    let fake = translator();
+    let req = to_translate(&input, &output, ai::Provider::Local, &fake)?;
+    let (hard, stop) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let calls = Rc::new(Cell::new(0));
+    let backend = || Ok(mock(calls.clone(), stop.clone(), hard.clone(), true, false));
+    let report = run(&req, &hard, &stop, backend, |_| {})?;
+    assert!(report.stopped);
+    assert_eq!(translations(&report), [Some(Translation::Waiting), None]);
+    assert!(report.outcomes[0].label().ends_with("번역 대기"));
+    let translating = |a: &fake::Asked| a.line.contains("chat");
+    assert!(!fake.asked().iter().any(translating));
+    // The next run takes it from there.
+    stop.store(false, Ordering::Relaxed);
+    let backend = || {
+        Ok(mock(
+            calls.clone(),
+            stop.clone(),
+            hard.clone(),
+            false,
+            false,
+        ))
+    };
+    let report = run(&req, &hard, &stop, backend, |_| {})?;
+    assert_eq!(report.translations(), (2, 0, 0));
+    Ok(())
+}
+#[test]
+fn a_translation_that_is_cancelled_waits_for_the_next_time() -> anyhow::Result<()> {
+    for provider in [ai::Provider::OpenAi, ai::Provider::Local] {
+        let (_temp, input, output) = tree()?;
+        let (hard, stop) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let cancel = hard.clone();
+        let fake = Fake::new(move |_, _| {
+            cancel.store(true, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(400));
+            ok(serde_json::Value::Null)
+        });
+        let req = to_translate(&input, &output, provider, &fake)?;
+        let calls = Rc::new(Cell::new(0));
+        let backend = || {
+            Ok(mock(
+                calls.clone(),
+                stop.clone(),
+                hard.clone(),
+                false,
+                false,
+            ))
+        };
+        let report = run(&req, &hard, &stop, backend, |_| {})?;
+        assert!(report.cancelled);
+        assert_eq!(translations(&report)[0], Some(Translation::Waiting));
+        assert_eq!(report.translations().1, 0);
+        assert!(output.join("01.ko.srt").exists() || output.join("01.srt").exists());
     }
     Ok(())
 }
