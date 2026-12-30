@@ -5,10 +5,11 @@ import json
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from importlib.metadata import version
 from backends import MANGA, MODELS, PADDLES, download_source, load_backend, vl_options
-from detector import TextDetector, read
+from detector import TextDetector, read_all, together
 
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -17,6 +18,14 @@ sys.stdout = sys.stderr
 engine = None
 detector = None
 info = None
+decoders = ThreadPoolExecutor(4)
+
+
+def picture(path):
+    from PIL import Image
+    with Image.open(path) as image:
+        image.load()
+        return image
 
 
 def dispatch(req):
@@ -65,6 +74,7 @@ def dispatch(req):
                               **({"detector": detector.identity} if detector else {})},
                 "capabilities": {"input": "cropped_text_image", "gpu": True,
                     "confidence": False, "max_concurrency": 1,
+                    "together": together(engine, detector),
                     "internal_grayscale": model_id == MANGA,
                     "multiline_input": model_id != MANGA or engine.needs_detection,
                     "multiline_reliable": False}}
@@ -73,17 +83,18 @@ def dispatch(req):
         if engine is None or info is None:
             raise RuntimeError("Initialize worker first")
         import torch
-        from PIL import Image
         cuda = info["device"].startswith("cuda")
         if cuda:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         start = time.perf_counter()
-        with Image.open(req["image"]) as image, torch.inference_mode():
-            text = read(engine, detector, image)
+        images = list(decoders.map(picture, req["images"]))
+        with torch.inference_mode():
+            texts = read_all(engine, detector, images)
         if cuda:
             torch.cuda.synchronize()
-        return {"text": text, "elapsed_ms": (time.perf_counter()-start)*1000,
+        elapsed = (time.perf_counter()-start)*1000
+        return {"texts": texts, "elapsed_ms": elapsed/len(texts),
                 "confidence": None,
                 "peak_vram_mb": torch.cuda.max_memory_allocated()/1024**2 if cuda else None,
                 **info}

@@ -308,6 +308,7 @@ impl Studio {
             });
             theme::card(ui,"중복 정리·재사용",|ui| {
             ui.checkbox(&mut self.settings.merge_similar,"연속된 같은 자막 통합");guide::hint(ui,"merge",self.show_setting_help);
+            ui.checkbox(&mut self.settings.skip_same,"같은 자막이 이어지면 건너뛰며 읽기");guide::hint(ui,"skip",self.show_setting_help);
             ui.checkbox(&mut self.settings.fast,"완전히 같은 이미지 바로 재사용");guide::hint(ui,"reuse",self.show_setting_help);
             });
             theme::card(ui,"자막 시각",|ui| {

@@ -19,9 +19,9 @@ for line in sys.stdin:
     result = {'model':model, 'pid':os.getpid(),
               'inference':inference, 'revision':'v1', 'device':'cpu',
               'capabilities':{'input':'cropped_text_image','gpu':False,'confidence':False,
-                              'max_concurrency':1,'internal_grayscale':False,'multiline_reliable':False}}
+                              'max_concurrency':1,'together':3 if model == 'mock-together' else 1,'internal_grayscale':False,'multiline_reliable':False}}
     if op == 'ocr':
-        name = Path(req['image']).stem
+        name = Path(req['images'][0]).stem
         if name == 'exit':
             os._exit(7)
         if name == 'cancel':
@@ -33,8 +33,12 @@ for line in sys.stdin:
             continue
         if name == 'bad_id':
             req['id'] += 1
-        count += 1
-        # Only Japanese is translated.
-        text = f'字幕{count}' if model == 'mock-japanese' else str(count)
-        result.update(text=text,elapsed_ms=1,confidence=None)
+        texts = []
+        for _ in req['images']:
+            count += 1
+            # Only Japanese is translated.
+            texts.append(f'字幕{count}' if model == 'mock-japanese' else str(count))
+        if name == 'short':
+            texts.pop()
+        result.update(texts=texts,elapsed_ms=1,confidence=None)
     print(json.dumps({'id':req['id'],'ok':True,'result':result}),flush=True)

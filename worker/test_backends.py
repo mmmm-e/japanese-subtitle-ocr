@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 from unittest import mock
 import backends
+import detector
 from backends import (HAYAI, MANGA, MODELS, PADDLE_VL, PADDLE_MANGA, HayaiBackend, SubtitleBackend, TokenCounter, TokenLimitError,
                       download_source, is_scenery, load_backend, subtitle_text, vl_options)
 
@@ -23,7 +24,9 @@ class Tokens:
 
 
 def hayai(text, tokens):
-    """The adapter around a model that writes `text` in so many tokens."""
+    """The adapter around a model that writes `text` in so many tokens, for each picture."""
+    counts = tokens if isinstance(tokens, list) else [tokens]
+
     class Model:
         device = "cpu"
 
@@ -31,12 +34,13 @@ def hayai(text, tokens):
             # The real one looks inside processors this way.
             tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
             assert (tokenizer.pad_token_id, tokenizer.bos_token_id, tokenizer.eos_token_id) == (0, 1, 2)
-            return [tokenizer.decode([9] * tokens, skip_special_tokens=True)]
+            assert pixels == mask == shapes == len(counts)
+            return [tokenizer.decode([9] * count, skip_special_tokens=True) for count in counts]
 
     backend = HayaiBackend.__new__(HayaiBackend)
     backend.model, backend.dtype, backend.tokens = Model(), None, TokenCounter(Tokens(text))
     backend.patches = lambda images, device, dtype: dict.fromkeys(
-        ("pixel_values", "pixel_attention_mask", "spatial_shapes"))
+        ("pixel_values", "pixel_attention_mask", "spatial_shapes"), len(images))
     return backend
 
 
@@ -76,6 +80,17 @@ class BackendOptionsTest(unittest.TestCase):
         with self.assertRaises(TokenLimitError):
             hayai("ああああ", tokens=HayaiBackend.max_tokens).recognize(Picture())
         self.assertEqual(hayai("", tokens=0).recognize(Picture()), "")
+
+    def test_hayai_reads_several_pictures_at_once(self):
+        backend = hayai("字 幕", tokens=[5, HayaiBackend.max_tokens, 5])
+        # Counts of an earlier request must not get in the way.
+        for _ in range(2):
+            self.assertEqual(backend.recognize_all([Picture()] * 3), ["字幕", None, "字幕"])
+
+    def test_only_models_that_can_read_several_pictures_at_once(self):
+        self.assertGreater(detector.together(hayai("", 0), None), 1)
+        self.assertEqual(detector.together(hayai("", 0), "a detector"), 1)
+        self.assertEqual(detector.together(SubtitleBackend.__new__(SubtitleBackend), None), 1)
 
     def test_hayai_text_on_empty_pictures_is_dropped(self):
         for text in ("", "…", "ー", "〜", "ン", "ッ！", "이곳에선다들거짓말만해요", "이때 1월, TV"):

@@ -1,7 +1,7 @@
 import unittest
 from PIL import Image
 from backends import TokenLimitError
-from detector import FAILED_TEXT, group_blocks, is_vertical, read, sample_points
+from detector import FAILED_TEXT, group_blocks, is_vertical, read, read_all, sample_points
 
 class Engine:
     def __init__(self, *replies):
@@ -12,6 +12,20 @@ class Engine:
         if isinstance(reply, Exception):
             raise reply
         return reply
+
+class Several(Engine):
+    """Reads up to three pictures at once."""
+    together = 3
+
+    def __init__(self, at_once, *replies):
+        super().__init__(*replies)
+        self.at_once, self.asked = at_once, []
+
+    def recognize_all(self, images):
+        self.asked.append(len(images))
+        if isinstance(self.at_once, Exception):
+            raise self.at_once
+        return self.at_once[:len(images)]
 
 class Detector:
     def __init__(self, count):
@@ -70,6 +84,23 @@ class DetectorTest(unittest.TestCase):
 
     def test_successful_read_never_loads_the_detector(self):
         self.assertEqual(read(Engine("text"), None, self.image, self.fail), "text")
+
+    def test_several_pictures_are_read_at_once_where_that_works(self):
+        engine = Several(["一", "二", "三"], "一人")
+        self.assertEqual(read_all(engine, None, [self.image] * 3), ["一", "二", "三"])
+        self.assertEqual(read_all(engine, None, [self.image]), ["一人"])
+        self.assertEqual(engine.asked, [3])
+        self.assertEqual(read_all(Engine("一", "二"), None, [self.image] * 2), ["一", "二"])
+
+    def test_one_picture_that_failed_is_tried_again_alone(self):
+        engine = Several(["一", None, "三"], "二")
+        self.assertEqual(read_all(engine, None, [self.image] * 3), ["一", "二", "三"])
+
+    def test_without_the_memory_for_several_pictures_they_are_read_one_by_one(self):
+        engine = Several(RuntimeError("out of memory"), "一", "二", "三", "四")
+        self.assertEqual(read_all(engine, None, [self.image] * 2), ["一", "二"])
+        self.assertEqual(read_all(engine, None, [self.image] * 2), ["三", "四"])
+        self.assertEqual(engine.asked, [2], "tried once")
 
     def test_other_errors_still_stop_the_run(self):
         with self.assertRaisesRegex(RuntimeError, "CUDA"):

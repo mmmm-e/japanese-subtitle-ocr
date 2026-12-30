@@ -187,7 +187,8 @@ fn stop_during_ocr_finishes_and_saves_current_video_only() -> anyhow::Result<()>
     )?;
     assert_eq!(started, vec![0]);
     assert_eq!(loads.get(), 1);
-    assert_eq!(calls.get(), 3);
+    // The first and the last of three pictures; they say the same.
+    assert_eq!(calls.get(), 2);
     assert!(report.stopped);
     assert!(!report.cancelled);
     assert_eq!(report.saved(), 1);

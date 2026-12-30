@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -28,6 +28,16 @@ pub struct Recognition {
     pub revision: String,
     pub device: String,
 }
+/// What the process says about some pictures: their texts, and what holds for each of them.
+#[derive(Deserialize)]
+struct Texts {
+    texts: Vec<String>,
+    elapsed_ms: f64,
+    confidence: Option<f32>,
+    model: String,
+    revision: String,
+    device: String,
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Capabilities {
     pub input: String,
@@ -41,6 +51,14 @@ pub trait OcrBackend {
     fn capabilities(&self) -> Capabilities;
     fn identity(&self) -> String;
     fn recognize(&mut self, image: &Path, c: &AtomicBool) -> Result<Recognition>;
+    /// How many pictures it reads faster at once than one by one.
+    fn together(&self) -> usize {
+        1
+    }
+    /// Reads some pictures, not more than `together`. The answers have the same order.
+    fn recognize_all(&mut self, images: &[PathBuf], c: &AtomicBool) -> Result<Vec<Recognition>> {
+        images.iter().map(|i| self.recognize(i, c)).collect()
+    }
     /// False once the backend has failed and has to be loaded again.
     fn usable(&self) -> bool {
         true
@@ -182,12 +200,37 @@ impl OcrBackend for Worker {
         )
     }
     fn recognize(&mut self, image: &Path, c: &AtomicBool) -> Result<Recognition> {
-        Ok(serde_json::from_value(self.rpc(
-            serde_json::json!({"op":"ocr","image":fs::canonicalize(image)?}),
-            c,
-            // A repetition loop plus its block-by-block retry takes ~40s per generation.
-            600,
-        )?)?)
+        let mut answers = self.recognize_all(&[image.into()], c)?;
+        Ok(answers.remove(0))
+    }
+    fn together(&self) -> usize {
+        let together = self.info["capabilities"]["together"].as_u64();
+        together.map_or(1, |n| n.clamp(1, 32) as usize)
+    }
+    fn recognize_all(&mut self, images: &[PathBuf], c: &AtomicBool) -> Result<Vec<Recognition>> {
+        let paths: Vec<_> = images
+            .iter()
+            .map(fs::canonicalize)
+            .collect::<Result<_, _>>()?;
+        // A repetition loop plus its block-by-block retry takes ~40s per generation.
+        let answer = self.rpc(serde_json::json!({"op":"ocr","images":paths}), c, 600)?;
+        let read: Texts = serde_json::from_value(answer)?;
+        if read.texts.len() != images.len() {
+            bail!(
+                "OCR: {} answers for {} pictures",
+                read.texts.len(),
+                images.len()
+            );
+        }
+        let one = |text| Recognition {
+            text,
+            elapsed_ms: read.elapsed_ms,
+            confidence: read.confidence,
+            model: read.model.clone(),
+            revision: read.revision.clone(),
+            device: read.device.clone(),
+        };
+        Ok(read.texts.into_iter().map(one).collect())
     }
     fn usable(&self) -> bool {
         self.usable

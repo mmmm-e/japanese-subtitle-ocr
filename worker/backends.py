@@ -157,18 +157,21 @@ class TokenCounter:
     would take that instead."""
 
     def __init__(self, tokenizer):
-        self.wrapped, self.count = tokenizer, 0
+        # One count for each text since the list was last emptied.
+        self.wrapped, self.counts = tokenizer, []
         self.bos_token_id, self.eos_token_id, self.pad_token_id = map(
             tokenizer.token_to_id, ("<bos>", "<eos>", "<pad>"))
 
     def decode(self, tokens, skip_special_tokens=True):
-        self.count = len(tokens)
+        self.counts.append(len(tokens))
         return self.wrapped.decode(tokens, skip_special_tokens=skip_special_tokens)
 
 
 class HayaiBackend:
     needs_detection = False
     max_tokens = 128
+    # Pictures read at once. More hardly made it faster.
+    together = 8
 
     def __init__(self, local, device, request):
         import torch
@@ -192,14 +195,25 @@ class HayaiBackend:
                           "max_new_tokens": self.max_tokens, "dtype": str(self.dtype)}
 
     def recognize(self, image):
-        inputs = self.patches([image.convert("RGB")], device=self.model.device, dtype=self.dtype)
-        text = self.model.generate(
+        text = self.recognize_all([image])[0]
+        if text is None:
+            raise TokenLimitError("OCR reached token limit; result withheld to avoid truncated subtitles. Crop a smaller region.")
+        return text
+
+    def recognize_all(self, images):
+        """The text of every picture, None for one that reached the token limit."""
+        inputs = self.patches([image.convert("RGB") for image in images], device=self.model.device, dtype=self.dtype)
+        self.tokens.counts.clear()
+        texts = self.model.generate(
             inputs["pixel_values"], inputs["pixel_attention_mask"], inputs["spatial_shapes"], self.tokens,
-            max_new_tokens=self.max_tokens, dtype=self.dtype, use_cuda_graph=False)[0]
+            max_new_tokens=self.max_tokens, dtype=self.dtype, use_cuda_graph=False)
+        return [self.finish(text, count) for text, count in zip(texts, self.tokens.counts, strict=True)]
+
+    def finish(self, text, count):
         if is_scenery(text):
             return ""
-        if self.tokens.count >= self.max_tokens:
-            raise TokenLimitError("OCR reached token limit; result withheld to avoid truncated subtitles. Crop a smaller region.")
+        if count >= self.max_tokens:
+            return None
         # Only words in Latin letters are separated by spaces.
         return re.sub(r"(?<![!-~])\s+|\s+(?![!-~])", "", restore_punctuation(text))
 

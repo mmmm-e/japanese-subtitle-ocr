@@ -180,7 +180,7 @@ pub fn delete_frames(v: &Video) -> Result<u64> {
 }
 /// Picks frames for OCR, timed on the same clock as playback.
 pub fn sample(v: &Video, s: &Settings, c: &AtomicBool) -> Result<Vec<Frame>> {
-    sample_with(v, s, &[], c)
+    sample_with(v, s, &[], c, &mut |_| {})
 }
 /// Like `sample`, and also gets what it takes to correct the times of subtitles in these areas.
 pub fn sample_for(
@@ -189,10 +189,21 @@ pub fn sample_for(
     s: &Settings,
     c: &AtomicBool,
 ) -> Result<Vec<Frame>> {
-    match s.fit_times {
-        true => sample_with(v, s, &strips(v, tracks, s)?, c),
-        false => sample(v, s, c),
-    }
+    sample_into(v, tracks, s, c, &mut |_| {})
+}
+/// Like `sample_for`, and hands on every frame as soon as its picture is there.
+pub(crate) fn sample_into(
+    v: &Video,
+    tracks: &[RegionTrack],
+    s: &Settings,
+    c: &AtomicBool,
+    found: &mut dyn FnMut(Frame),
+) -> Result<Vec<Frame>> {
+    let strips = match s.fit_times {
+        true => strips(v, tracks, s)?,
+        false => Vec::new(),
+    };
+    sample_with(v, s, &strips, c, found)
 }
 fn frame_folder(v: &Video, s: &Settings) -> Result<PathBuf> {
     Ok(video_cache(v)?.join(format!("frames-{}-pts-v1", s.fps)))
@@ -206,11 +217,19 @@ pub(crate) fn strips(v: &Video, tracks: &[RegionTrack], s: &Settings) -> Result<
     });
     strips.collect()
 }
-fn sample_with(v: &Video, s: &Settings, strips: &[Strip], c: &AtomicBool) -> Result<Vec<Frame>> {
-    let mut frames = sample_from_first(v, s, strips, c)?;
-    for frame in &mut frames {
+fn sample_with(
+    v: &Video,
+    s: &Settings,
+    strips: &[Strip],
+    c: &AtomicBool,
+    found: &mut dyn FnMut(Frame),
+) -> Result<Vec<Frame>> {
+    let mut frames = Vec::new();
+    sample_from_first(v, s, strips, c, &mut |mut frame| {
         frame.time += v.delay;
-    }
+        frames.push(frame.clone());
+        found(frame);
+    })?;
     Ok(frames)
 }
 /// Times count from the first picture; the cached manifest stores them this way.
@@ -219,26 +238,39 @@ fn sample_from_first(
     s: &Settings,
     strips: &[Strip],
     c: &AtomicBool,
-) -> Result<Vec<Frame>> {
+    found: &mut dyn FnMut(Frame),
+) -> Result<()> {
     let dir = frame_folder(v, s)?;
     fs::create_dir_all(&dir)?;
     let manifest = dir.join("manifest.json");
     let known = read_cache::<Vec<Frame>>(&manifest).filter(|f| f.iter().all(|f| f.path.exists()));
     let missing: Vec<_> = strips.iter().filter(|s| !s.ready()).collect();
-    if let (Some(frames), true) = (&known, missing.is_empty()) {
-        return Ok(frames.clone());
+    let wanted = known.is_none();
+    known.into_iter().flatten().for_each(&mut *found);
+    if !wanted && missing.is_empty() {
+        return Ok(());
     }
     // FFmpeg rewrites files in place; a stale list must not vouch for them.
-    let stale = known.is_none().then_some(&manifest);
+    let stale = wanted.then_some(&manifest);
     for list in stale.into_iter().chain(missing.iter().map(|s| &s.times)) {
         if list.exists() {
             fs::remove_file(list)?;
         }
     }
+    let picture = |index: usize| dir.join(format!("{:08}.png", index + 1));
+    if wanted {
+        // What a cancelled run left behind would look like pictures that are ready.
+        for old in fs::read_dir(&dir)? {
+            let old = old?.path();
+            if old.extension().is_some_and(|e| e == "png") {
+                fs::remove_file(old)?;
+            }
+        }
+    }
     // The video is decoded once for everything that is needed. All of it must be one graph:
     // separate ones run at the same time, and what they report gets mixed up within a line.
     let mut branches = Vec::new();
-    if known.is_none() {
+    if wanted {
         let apart = 1. / s.fps as f64;
         branches.push(format!(
             "select='isnan(prev_selected_t)+gte(t-prev_selected_t,{apart})',showinfo@frames"
@@ -257,7 +289,7 @@ fn sample_from_first(
         .arg(&v.path)
         .args(["-filter_complex", &graph]);
     let mut outputs = (0..branches.len()).map(|i| format!("[out{i}]"));
-    if known.is_none() {
+    if wanted {
         cmd.arg("-map").args(outputs.next());
         cmd.args(["-fps_mode", "vfr"])
             // The same pixels for a little more disk space, written several times faster.
@@ -274,7 +306,6 @@ fn sample_from_first(
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = mpsc::channel();
     let reader = thread::spawn(move || {
-        let mut times: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut tail = String::new();
         // FFmpeg echoes container tags verbatim, and Japanese files may hold Shift-JIS there.
         for l in BufReader::new(stderr)
@@ -282,14 +313,16 @@ fn sample_from_first(
             .map_while(std::result::Result::ok)
         {
             let l = String::from_utf8_lossy(&l).into_owned();
-            if let Some((name, time)) = shown_by(&l) {
-                times.entry(name).or_default().push(time);
+            if let Some(shown) = shown_by(&l) {
+                let _ = tx.send(shown);
             }
             tail = l;
         }
-        let _ = tx.send((times, tail));
+        tail
     });
     let start = Instant::now();
+    let mut times: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut frames: Vec<Frame> = Vec::new();
     let status = loop {
         if c.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(86400) {
             terminate_process(&mut child);
@@ -299,31 +332,42 @@ fn sample_from_first(
         if let Some(s) = child.try_wait()? {
             break s;
         }
-        thread::sleep(Duration::from_millis(50));
+        for (name, time) in rx.try_iter() {
+            times.entry(name).or_default().push(time);
+        }
+        let times = times.get("frames").map_or(&[][..], |t| t);
+        // FFmpeg writes one after the other, so a picture is whole once the next one is there.
+        while frames.len() < times.len() && picture(frames.len() + 1).exists() {
+            let (time, path) = (times[frames.len()], picture(frames.len()));
+            frames.push(Frame { time, path });
+            found(frames[frames.len() - 1].clone());
+        }
+        thread::sleep(Duration::from_millis(20));
     };
-    let _ = reader.join();
-    let (mut times, tail) = rx.recv()?;
+    let tail = reader.join().unwrap_or_default();
+    for (name, time) in rx.try_iter() {
+        times.entry(name).or_default().push(time);
+    }
     if !status.success() {
         bail!("FFmpeg: {tail}");
     }
     for (i, strip) in missing.iter().enumerate() {
         strip.save_times(times.remove(&format!("strip{i}")).unwrap_or_default())?;
     }
-    if let Some(frames) = known {
-        return Ok(frames);
+    if !wanted {
+        return Ok(());
     }
+    let handed_on = frames.len();
     let times = times.remove("frames").unwrap_or_default();
-    let frames: Vec<_> = times
-        .into_iter()
-        .enumerate()
-        .map(|(i, time)| Frame {
-            time,
-            path: dir.join(format!("{:08}.png", i + 1)),
-        })
-        .collect();
+    let rest = times.into_iter().enumerate().skip(handed_on);
+    frames.extend(rest.map(|(i, time)| Frame {
+        time,
+        path: picture(i),
+    }));
     if frames.is_empty() || frames.iter().any(|f| !f.path.exists()) {
         bail!("Frame/PTS manifest mismatch");
     }
     write_atomic(&manifest, &serde_json::to_vec(&frames)?)?;
-    Ok(frames)
+    frames.drain(handed_on..).for_each(found);
+    Ok(())
 }

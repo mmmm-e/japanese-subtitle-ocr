@@ -59,6 +59,8 @@ fn mock_video_to_srt_and_cache() -> anyhow::Result<()> {
     capture(cmd, &cancel, std::time::Duration::from_secs(30))?;
     let s = Settings {
         fps: 2,
+        // The answers belong to the pictures in their order.
+        skip_same: false,
         ..Default::default()
     };
     let v = probe(&path, &s, &cancel)?;
@@ -214,6 +216,8 @@ fn one_unreadable_frame_is_marked_and_reported() -> anyhow::Result<()> {
     let cancel = AtomicBool::new(false);
     let s = Settings {
         fps: 2,
+        // The answers belong to the pictures in their order.
+        skip_same: false,
         ..Default::default()
     };
     let v = probe(&path, &s, &cancel)?;
@@ -414,6 +418,7 @@ fn unrelated_settings_and_old_cache_files_keep_ocr_results() -> anyhow::Result<(
     let cancel = AtomicBool::new(false);
     let base = Settings {
         fps: 2,
+        skip_same: false,
         ..Default::default()
     };
     let v = probe(&path, &base, &cancel)?;
@@ -425,7 +430,12 @@ fn unrelated_settings_and_old_cache_files_keep_ocr_results() -> anyhow::Result<(
         Ok(mock.calls)
     };
     assert_eq!(calls(&base)?, 3);
-    // Move the results to the names an earlier version of the app gave them.
+    // Move the results to the names an earlier version of the app gave them. It did not know
+    // of skipping.
+    let earlier = Settings {
+        skip_same: true,
+        ..base.clone()
+    };
     let root = video_cache(&v)?;
     let results: Vec<PathBuf> = std::fs::read_dir(root.join("ocr"))?
         .map(|e| Ok(e?.path()))
@@ -440,7 +450,7 @@ fn unrelated_settings_and_old_cache_files_keep_ocr_results() -> anyhow::Result<(
         };
         std::fs::rename(
             name(&base.ocr_cache_settings()),
-            name(&serde_json::to_string(&base)?),
+            name(&serde_json::to_string(&earlier)?),
         )?;
     }
     assert_eq!(calls(&base)?, 0, "results of the earlier version");

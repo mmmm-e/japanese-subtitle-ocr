@@ -178,6 +178,24 @@ def read_blocks(engine, detector, image):
     return "\n".join(t for t in texts if t == FAILED_TEXT or JAPANESE.search(t)) or None
 
 
+def together(engine, detector):
+    """How many pictures are read faster at once than one by one."""
+    return 1 if detector else getattr(engine, "together", 1)
+
+
+def read_all(engine, detector, images):
+    """What read() says about every picture. Those that fit are read at once."""
+    texts = [None] * len(images)
+    if 1 < len(images) <= together(engine, detector):
+        try:
+            texts = engine.recognize_all(images)
+        except Exception as error:
+            print(f"Reading one by one from now on: {type(error).__name__}: {error}", file=sys.stderr)
+            engine.together = 1
+    # Here the memory of a failed attempt is free again.
+    return [read(engine, detector, image) if text is None else text for text, image in zip(texts, images, strict=True)]
+
+
 def read(engine, detector, image, fallback=fallback_detector):
     """With a detector, read its blocks. Otherwise read the whole region and retry by blocks on failure."""
     if detector:

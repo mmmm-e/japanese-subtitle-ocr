@@ -243,10 +243,7 @@ impl Service {
                 self.model(&s)?;
                 self.test(&v, t, r, &s)?;
             }
-            Job::Run(v, r, s, translator) => {
-                self.model(&s)?;
-                self.extract(&v, &r, &s, translator.as_deref())?;
-            }
+            Job::Run(v, r, s, translator) => self.extract(&v, &r, &s, translator.as_deref())?,
             Job::Quit => {}
         }
         Ok(())
@@ -316,23 +313,24 @@ impl Service {
         s: &Settings,
         translator: Option<&ai::Client>,
     ) -> anyhow::Result<()> {
-        let w = self.worker.as_mut().expect("just prepared");
-        self.tx.send(Event::Info("검사할 프레임을 준비하는 중입니다. 취소할 수 있으며 아직 인식 진행률은 0%일 수 있습니다.".into()))?;
-        let frames = sample_for(v, r, s, &self.cancel)?;
-        self.tx.send(Event::Info(format!(
-            "{}장 인식 중 | 장치 {} | GPU {}",
-            frames.len(),
-            w.info["device"].as_str().unwrap_or("확인 중"),
-            w.info["gpu"].as_str().unwrap_or("확인 중")
-        )))?;
+        // FFmpeg takes the pictures out of the video while the model is loaded and reads.
         let Extraction {
             segments,
             skipped,
             judged,
             fitted,
-        } = extract_tracks(v, &frames, r, s, w, &self.cancel, |p, rows| {
-            let _ = self.tx.send(Event::Progress(p));
-            let _ = self.tx.send(Event::Rows(rows.to_vec()));
+        } = while_sampling(v, r, s, |feed| {
+            self.model(s)?;
+            let w = self.worker.as_mut().expect("just prepared");
+            self.tx.send(Event::Info(format!(
+                "화면을 준비하면서 자막을 읽는 중입니다. | 장치 {} | GPU {}",
+                w.info["device"].as_str().unwrap_or("확인 중"),
+                w.info["gpu"].as_str().unwrap_or("확인 중")
+            )))?;
+            extract_feed(v, feed, r, s, w, &self.cancel, |p, rows| {
+                let _ = self.tx.send(Event::Progress(p));
+                let _ = self.tx.send(Event::Rows(rows.to_vec()));
+            })
         })?;
         let mut done = format!(
             "추출 완료: {}개 구간입니다. 재생하며 검토한 뒤 파일로 저장하세요.",

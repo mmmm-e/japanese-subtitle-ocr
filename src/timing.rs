@@ -16,11 +16,11 @@ use std::{
 };
 
 /// Pixels of a small picture. Letters are still a few pixels wide.
-const PIXELS: f32 = 24000.;
+pub(crate) const PIXELS: f32 = 24000.;
 /// Brighter or darker by this much is another thing in the picture.
 const OTHER: u8 = 36;
 /// What compression does to a still picture.
-const NOISE: u8 = 22;
+pub(crate) const NOISE: u8 = 22;
 /// Share of the letters that must change at once, on top of what changes little by little.
 const SUDDEN: f32 = 0.18;
 

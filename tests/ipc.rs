@@ -29,6 +29,32 @@ fn worker_reuses_process_and_reports_errors() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
+fn several_pictures_are_read_in_one_request() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let picture = |name: &str| -> anyhow::Result<std::path::PathBuf> {
+        let path = tmp.path().join(name).with_extension("png");
+        std::fs::write(&path, b"fixture")?;
+        Ok(path)
+    };
+    let (a, b, short) = (picture("a")?, picture("b")?, picture("short")?);
+    let c = AtomicBool::new(false);
+    assert_eq!(Worker::start(&settings(), &c)?.together(), 1);
+    let several = Settings {
+        model: "mock-together".into(),
+        ..settings()
+    };
+    let mut worker = Worker::start(&several, &c)?;
+    assert_eq!(worker.together(), 3);
+    let read = worker.recognize_all(&[a.clone(), b.clone(), a], &c)?;
+    let texts: Vec<_> = read.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(texts, ["1", "2", "3"]);
+    assert!(read.iter().all(|r| r.model == "mock-together"));
+    // Nobody could tell which picture was left out.
+    let error = worker.recognize_all(&[short, b], &c).unwrap_err();
+    assert!(error.to_string().contains("1 answers for 2 pictures"));
+    Ok(())
+}
+#[test]
 fn worker_exit_and_bad_id_are_detected() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let c = AtomicBool::new(false);

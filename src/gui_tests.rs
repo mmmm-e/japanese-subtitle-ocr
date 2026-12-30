@@ -1038,7 +1038,7 @@ fn the_window_rests_when_nothing_happens() {
     }
 }
 #[test]
-fn exact_times_can_be_switched_off() {
+fn exact_times_and_skipping_can_be_switched_off() {
     let mut gui = Gui::new();
     // High enough for all settings.
     gui.size.y = 4000.;
@@ -1046,4 +1046,7 @@ fn exact_times_can_be_switched_off() {
     assert!(gui.app.settings.fit_times);
     gui.press("자막이 바뀌는 순간에 시각 맞추기");
     assert!(!gui.app.settings.fit_times);
+    assert!(gui.app.settings.skip_same);
+    gui.press("같은 자막이 이어지면 건너뛰며 읽기");
+    assert!(!gui.app.settings.skip_same);
 }
