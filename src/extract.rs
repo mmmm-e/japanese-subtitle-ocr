@@ -1,9 +1,11 @@
 //! Reads the subtitles of a video: frame by frame, then as rows with a beginning and an end.
 use crate::{
     cache::{key, read_cache, write_atomic},
-    check, color, has_failed, skipped_notice, sort_segments, temporal, video_cache,
-    without_failures, Frame, OcrBackend, Recognition, Region, RegionTrack, Segment, Settings,
-    SkippedFrame, SubtitleLane, Video,
+    check, color, has_failed, skipped_notice, sort_segments, temporal,
+    timing::{self, Fitted},
+    video::strips,
+    video_cache, without_failures, Frame, OcrBackend, Recognition, Region, RegionTrack, Segment,
+    Settings, SkippedFrame, SubtitleLane, Video,
 };
 use anyhow::{bail, Context, Result};
 use std::{
@@ -93,6 +95,9 @@ pub struct Extraction {
     pub skipped: Vec<SkippedFrame>,
     /// Whether the check for scenery read as text could tell. None if it was not asked for.
     pub judged: Option<bool>,
+    /// How many times were corrected. None if that is off or the frames came without what it
+    /// takes, see `sample_for`.
+    pub fitted: Option<Fitted>,
 }
 /// An empty subtitle file would look like a success although nothing could be read.
 fn ensure_readable(result: Extraction) -> Result<Extraction> {
@@ -256,6 +261,7 @@ fn extract_region(
         segments,
         skipped,
         judged: None,
+        fitted: None,
     };
     Ok((result, crops))
 }
@@ -310,12 +316,17 @@ pub fn extract_tracks(
     let mut complete = Vec::new();
     let mut skipped = Vec::new();
     let mut crops = Vec::new();
+    let mut fitted: Option<Fitted> = None;
+    let strips = match s.fit_times {
+        true => strips(v, tracks, s)?,
+        false => Vec::new(),
+    };
     // Reading colours comes last and takes a small part of the time.
     let ocr_share = if s.colors || s.doubts { 0.95 } else { 1. };
     let mut reported = Instant::now();
     for (index, track) in tracks.iter().enumerate() {
         check(c)?;
-        let (part, seen) = extract_region(v, frames, track.region, s, ocr, c, |p, current| {
+        let (mut part, seen) = extract_region(v, frames, track.region, s, ocr, c, |p, current| {
             // Copying all rows for every picture would take ever longer.
             if p < 1. && reported.elapsed() < REPORT_EVERY {
                 return;
@@ -331,6 +342,13 @@ pub fn extract_tracks(
             progress(done * ocr_share, &combined);
         })?;
         crops.push(seen);
+        if let Some(strip) = strips.get(index) {
+            if let Some(done) = timing::fit(&mut part.segments, frames, strip, v, c)? {
+                let all = fitted.get_or_insert_default();
+                all.found += done.found;
+                all.of += done.of;
+            }
+        }
         complete.extend(part.segments.into_iter().map(|mut r| {
             r.lane = track.lane;
             r
@@ -368,6 +386,7 @@ pub fn extract_tracks(
         segments: complete,
         skipped,
         judged,
+        fitted,
     })?;
     let id = key(format!(
         "tracks-v1:{}:{}:{}",

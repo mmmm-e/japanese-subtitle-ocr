@@ -318,7 +318,7 @@ impl Service {
     ) -> anyhow::Result<()> {
         let w = self.worker.as_mut().expect("just prepared");
         self.tx.send(Event::Info("검사할 프레임을 준비하는 중입니다. 취소할 수 있으며 아직 인식 진행률은 0%일 수 있습니다.".into()))?;
-        let frames = sample(v, s, &self.cancel)?;
+        let frames = sample_for(v, r, s, &self.cancel)?;
         self.tx.send(Event::Info(format!(
             "{}장 인식 중 | 장치 {} | GPU {}",
             frames.len(),
@@ -329,6 +329,7 @@ impl Service {
             segments,
             skipped,
             judged,
+            fitted,
         } = extract_tracks(v, &frames, r, s, w, &self.cancel, |p, rows| {
             let _ = self.tx.send(Event::Progress(p));
             let _ = self.tx.send(Event::Rows(rows.to_vec()));
@@ -337,6 +338,15 @@ impl Service {
             "추출 완료: {}개 구간입니다. 재생하며 검토한 뒤 파일로 저장하세요.",
             segments.len()
         );
+        match fitted {
+            Some(Fitted { found, of }) if of > 0 => {
+                done += &format!("\n자막이 바뀌는 시각 {of}곳 중 {found}곳을 화면에 맞췄습니다.");
+            }
+            None if s.fit_times => {
+                done += "\n장면을 비교할 그림을 준비하지 못해 자막 시각은 맞추지 않았습니다.";
+            }
+            _ => {}
+        }
         if !skipped.is_empty() {
             done = format!("{done}\n{}", skipped_notice(&skipped));
         }
@@ -489,6 +499,43 @@ mod tests {
         let (next, device, failed) = run(&tx, &rx, Job::Init(good));
         assert!(!failed && next.is_some() && next != again);
         assert_eq!(device.len(), 1, "{device:?}");
+        drop(tx);
+        thread.join().unwrap();
+    }
+    #[test]
+    fn an_extraction_tells_about_the_times_it_corrected() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("clip.mkv");
+        let mut cmd = command("ffmpeg");
+        cmd.args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc=size=160x90:rate=12:duration=1.5")
+            .args(["-c:v", "ffv1"])
+            .arg(&path);
+        assert!(cmd.status().unwrap().success());
+        let s = Settings {
+            worker: "tests/fake_worker.py".into(),
+            ..Default::default()
+        };
+        let v = probe(&path, &s, &AtomicBool::new(false)).unwrap();
+        let (tx, jobs) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        let thread = thread::spawn(move || service(jobs, events, Default::default()));
+        let whole = RegionTrack {
+            lane: SubtitleLane::Single,
+            region: Region::default(),
+        };
+        tx.send(Job::Run(v, vec![whole], s, None)).unwrap();
+        let mut told = String::new();
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Event::Info(s) => told = s,
+                Event::Error(e) => panic!("{e}"),
+                Event::Done => break,
+                _ => {}
+            }
+        }
+        // Every picture reads differently here, so there are times in between.
+        assert!(told.contains("자막이 바뀌는 시각 "), "{told}");
         drop(tx);
         thread.join().unwrap();
     }

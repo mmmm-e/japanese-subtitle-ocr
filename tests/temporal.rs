@@ -209,6 +209,20 @@ fn auto_grouping_never_changes_user_edited_text_and_honors_cancel() -> anyhow::R
     Ok(())
 }
 #[test]
+fn exact_times_are_a_setting_that_keeps_ocr_results() -> anyhow::Result<()> {
+    let usual = Settings::default();
+    let off = Settings {
+        fit_times: false,
+        ..usual.clone()
+    };
+    assert!(usual.fit_times && Settings::from_json_bytes(b"{}")?.fit_times);
+    assert_eq!(usual.ocr_cache_settings(), off.ocr_cache_settings());
+    assert_eq!(usual.worker_signature(), off.worker_signature());
+    assert!(!serde_json::to_string(&usual)?.contains("fit_times"));
+    assert!(!Settings::from_json_bytes(&serde_json::to_vec(&off)?)?.fit_times);
+    Ok(())
+}
+#[test]
 fn grouping_setting_does_not_invalidate_raw_ocr_cache() -> anyhow::Result<()> {
     let old = Settings::default();
     let off = Settings {

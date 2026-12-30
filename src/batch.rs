@@ -1,5 +1,5 @@
 use crate::{
-    ai, ai_translate, check, delete_frames, export, extract_tracks, key, probe, sample,
+    ai, ai_translate, check, delete_frames, export, extract_tracks, key, probe, sample_for,
     skipped_notice, without_failures, Frame, OcrBackend, RegionTrack, Segment, Settings,
     SkippedFrame, Video,
 };
@@ -508,7 +508,7 @@ impl<'scope> Early<'scope> {
         let (index, item) = rest.find(|(_, i)| !finished(request, i).unwrap_or(true))?;
         let work = scope.spawn(move || {
             let video = open(request, item, cancel).ok()?;
-            let _ = sample(&video, &request.settings, cancel);
+            let _ = sample_for(&video, &request.tracks, &request.settings, cancel);
             Some(video)
         });
         Some(Self { index, work })
@@ -709,7 +709,7 @@ pub fn run(
                 if let Some(ready) = early.take_if(|e| e.index == index) {
                     ready.wait(hard_cancel, &enough);
                 }
-                let frames = sample(video, &request.settings, hard_cancel)?;
+                let frames = sample_for(video, &request.tracks, &request.settings, hard_cancel)?;
                 if early.is_none() {
                     early = Early::start(scope, request, index, &enough);
                 }

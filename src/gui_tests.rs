@@ -1037,3 +1037,13 @@ fn the_window_rests_when_nothing_happens() {
         gui.app.busy = false;
     }
 }
+#[test]
+fn exact_times_can_be_switched_off() {
+    let mut gui = Gui::new();
+    // High enough for all settings.
+    gui.size.y = 4000.;
+    gui.rest(3);
+    assert!(gui.app.settings.fit_times);
+    gui.press("자막이 바뀌는 순간에 시각 맞추기");
+    assert!(!gui.app.settings.fit_times);
+}

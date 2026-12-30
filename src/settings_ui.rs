@@ -310,6 +310,9 @@ impl Studio {
             ui.checkbox(&mut self.settings.merge_similar,"연속된 같은 자막 통합");guide::hint(ui,"merge",self.show_setting_help);
             ui.checkbox(&mut self.settings.fast,"완전히 같은 이미지 바로 재사용");guide::hint(ui,"reuse",self.show_setting_help);
             });
+            theme::card(ui,"자막 시각",|ui| {
+            ui.checkbox(&mut self.settings.fit_times,"자막이 바뀌는 순간에 시각 맞추기");guide::hint(ui,"times",self.show_setting_help);
+            });
             theme::card(ui,"저장 공간",|ui| {
             ui.checkbox(&mut self.settings.drop_frames,"추출이 끝나면 준비용 화면 그림 지우기");guide::hint(ui,"frames",self.show_setting_help);
             });

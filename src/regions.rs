@@ -53,7 +53,8 @@ impl Region {
             h: (b.1 - a.1).abs().max(Self::MIN_SIDE),
         }
     }
-    pub fn crop(&self, img: &image::DynamicImage) -> anyhow::Result<image::DynamicImage> {
+    /// Whether there is anything in it.
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
         if ![self.x, self.y, self.w, self.h]
             .iter()
             .all(|v| v.is_finite())
@@ -62,6 +63,10 @@ impl Region {
         {
             bail!("Invalid subtitle region");
         }
+        Ok(())
+    }
+    pub fn crop(&self, img: &image::DynamicImage) -> anyhow::Result<image::DynamicImage> {
+        self.check()?;
         let (w, h) = (img.width(), img.height());
         let x = (self.x.clamp(0., 0.999) * w as f32) as u32;
         let y = (self.y.clamp(0., 0.999) * h as f32) as u32;

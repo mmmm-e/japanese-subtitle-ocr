@@ -50,6 +50,9 @@ pub struct Settings {
     pub fast: bool,
     #[serde(skip_serializing_if = "is_true")]
     pub merge_similar: bool,
+    /// Move the times of subtitles to when they really appear and go away.
+    #[serde(skip_serializing_if = "is_true")]
+    pub fit_times: bool,
     /// Read letter and outline colours from the picture.
     #[serde(skip_serializing_if = "is_true")]
     pub colors: bool,
@@ -124,6 +127,7 @@ impl Settings {
     pub(crate) fn old_ocr_cache_settings(&self) -> String {
         let mut s = self.clone();
         s.merge_similar = true;
+        s.fit_times = true;
         s.colors = true;
         s.doubts = false;
         s.drop_frames = true;
@@ -159,6 +163,7 @@ impl Default for Settings {
             sharpen: false,
             fast: false,
             merge_similar: true,
+            fit_times: true,
             colors: true,
             doubts: false,
             drop_frames: true,

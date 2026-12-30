@@ -2,11 +2,13 @@
 use crate::{
     cache::{key, read_cache, write_atomic},
     process::{capture, capture_all, command, terminate_process},
-    Settings,
+    timing::Strip,
+    RegionTrack, Settings,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -34,6 +36,11 @@ pub struct Video {
 fn shown_time(line: &str) -> Option<f64> {
     let rest = line.split("pts_time:").nth(1)?;
     rest.split_whitespace().next()?.parse().ok()
+}
+/// The same from one of several, by the name behind its `@`.
+fn shown_by(line: &str) -> Option<(String, f64)> {
+    let name = line.split("[showinfo@").nth(1)?.split([' ', ']']).next()?;
+    Some((name.into(), shown_time(line)?))
 }
 /// Time of the first decodable picture on the file's own clock. Without `-copyts` FFmpeg may
 /// restart the clock at the picture (it does for TS), which would hide the delay.
@@ -173,47 +180,101 @@ pub fn delete_frames(v: &Video) -> Result<u64> {
 }
 /// Picks frames for OCR, timed on the same clock as playback.
 pub fn sample(v: &Video, s: &Settings, c: &AtomicBool) -> Result<Vec<Frame>> {
-    let mut frames = sample_from_first(v, s, c)?;
+    sample_with(v, s, &[], c)
+}
+/// Like `sample`, and also gets what it takes to correct the times of subtitles in these areas.
+pub fn sample_for(
+    v: &Video,
+    tracks: &[RegionTrack],
+    s: &Settings,
+    c: &AtomicBool,
+) -> Result<Vec<Frame>> {
+    match s.fit_times {
+        true => sample_with(v, s, &strips(v, tracks, s)?, c),
+        false => sample(v, s, c),
+    }
+}
+fn frame_folder(v: &Video, s: &Settings) -> Result<PathBuf> {
+    Ok(video_cache(v)?.join(format!("frames-{}-pts-v1", s.fps)))
+}
+/// The small pictures that belong to these areas. They live and die with the frames.
+pub(crate) fn strips(v: &Video, tracks: &[RegionTrack], s: &Settings) -> Result<Vec<Strip>> {
+    let dir = frame_folder(v, s)?;
+    let strips = tracks.iter().map(|t| {
+        t.region.check()?;
+        Ok(Strip::new(&dir, t.region, v))
+    });
+    strips.collect()
+}
+fn sample_with(v: &Video, s: &Settings, strips: &[Strip], c: &AtomicBool) -> Result<Vec<Frame>> {
+    let mut frames = sample_from_first(v, s, strips, c)?;
     for frame in &mut frames {
         frame.time += v.delay;
     }
     Ok(frames)
 }
 /// Times count from the first picture; the cached manifest stores them this way.
-fn sample_from_first(v: &Video, s: &Settings, c: &AtomicBool) -> Result<Vec<Frame>> {
-    let dir = video_cache(v)?.join(format!("frames-{}-pts-v1", s.fps));
+fn sample_from_first(
+    v: &Video,
+    s: &Settings,
+    strips: &[Strip],
+    c: &AtomicBool,
+) -> Result<Vec<Frame>> {
+    let dir = frame_folder(v, s)?;
     fs::create_dir_all(&dir)?;
     let manifest = dir.join("manifest.json");
-    if let Some(f) = read_cache::<Vec<Frame>>(&manifest) {
-        if f.iter().all(|f| f.path.exists()) {
-            return Ok(f);
+    let known = read_cache::<Vec<Frame>>(&manifest).filter(|f| f.iter().all(|f| f.path.exists()));
+    let missing: Vec<_> = strips.iter().filter(|s| !s.ready()).collect();
+    if let (Some(frames), true) = (&known, missing.is_empty()) {
+        return Ok(frames.clone());
+    }
+    // FFmpeg rewrites files in place; a stale list must not vouch for them.
+    let stale = known.is_none().then_some(&manifest);
+    for list in stale.into_iter().chain(missing.iter().map(|s| &s.times)) {
+        if list.exists() {
+            fs::remove_file(list)?;
         }
     }
-    // FFmpeg rewrites frames in place; a stale manifest must not vouch for them.
-    if manifest.exists() {
-        fs::remove_file(&manifest)?;
+    // The video is decoded once for everything that is needed. All of it must be one graph:
+    // separate ones run at the same time, and what they report gets mixed up within a line.
+    let mut branches = Vec::new();
+    if known.is_none() {
+        let apart = 1. / s.fps as f64;
+        branches.push(format!(
+            "select='isnan(prev_selected_t)+gte(t-prev_selected_t,{apart})',showinfo@frames"
+        ));
+    }
+    for (i, strip) in missing.iter().enumerate() {
+        branches.push(format!("{},showinfo@strip{i}", strip.filters()));
+    }
+    let mut graph = format!("[0:v:0]setpts=PTS-STARTPTS,split={}", branches.len());
+    graph.extend((0..branches.len()).map(|i| format!("[in{i}]")));
+    for (i, branch) in branches.iter().enumerate() {
+        graph += &format!(";[in{i}]{branch}[out{i}]");
     }
     let mut cmd = command(&s.ffmpeg);
     cmd.args(["-hide_banner", "-y", "-i"])
         .arg(&v.path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-an",
-            "-vf",
-            &format!("setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gte(t-prev_selected_t,{})',showinfo", 1. / s.fps as f64),
-            "-fps_mode",
-            "vfr",
-        ])
-        // The same pixels for a little more disk space, written several times faster.
-        .args(["-compression_level", "1", "-pred", "up"])
-        .arg(dir.join("%08d.png"));
+        .args(["-filter_complex", &graph]);
+    let mut outputs = (0..branches.len()).map(|i| format!("[out{i}]"));
+    if known.is_none() {
+        cmd.arg("-map").args(outputs.next());
+        cmd.args(["-fps_mode", "vfr"])
+            // The same pixels for a little more disk space, written several times faster.
+            .args(["-compression_level", "1", "-pred", "up"])
+            .arg(dir.join("%08d.png"));
+    }
+    for (strip, output) in missing.iter().zip(outputs) {
+        cmd.args(["-map", &output, "-fps_mode", "passthrough"])
+            .args(["-f", "rawvideo"])
+            .arg(&strip.pixels);
+    }
     // showinfo stderr is captured separately to preserve source PTS rather than frame-index timing.
     let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = mpsc::channel();
     let reader = thread::spawn(move || {
-        let mut times = Vec::new();
+        let mut times: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut tail = String::new();
         // FFmpeg echoes container tags verbatim, and Japanese files may hold Shift-JIS there.
         for l in BufReader::new(stderr)
@@ -221,7 +282,9 @@ fn sample_from_first(v: &Video, s: &Settings, c: &AtomicBool) -> Result<Vec<Fram
             .map_while(std::result::Result::ok)
         {
             let l = String::from_utf8_lossy(&l).into_owned();
-            times.extend(shown_time(&l));
+            if let Some((name, time)) = shown_by(&l) {
+                times.entry(name).or_default().push(time);
+            }
             tail = l;
         }
         let _ = tx.send((times, tail));
@@ -239,10 +302,17 @@ fn sample_from_first(v: &Video, s: &Settings, c: &AtomicBool) -> Result<Vec<Fram
         thread::sleep(Duration::from_millis(50));
     };
     let _ = reader.join();
-    let (times, tail) = rx.recv()?;
+    let (mut times, tail) = rx.recv()?;
     if !status.success() {
         bail!("FFmpeg: {tail}");
     }
+    for (i, strip) in missing.iter().enumerate() {
+        strip.save_times(times.remove(&format!("strip{i}")).unwrap_or_default())?;
+    }
+    if let Some(frames) = known {
+        return Ok(frames);
+    }
+    let times = times.remove("frames").unwrap_or_default();
     let frames: Vec<_> = times
         .into_iter()
         .enumerate()
