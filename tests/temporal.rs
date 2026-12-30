@@ -40,6 +40,10 @@ fn row(start: f64, observations: u32, text: &str, crop: &Path) -> Segment {
         variants: vec![],
         merge_kind: None,
         edited: false,
+        colors: None,
+        accents: vec![],
+        doubt: None,
+        original: None,
     }
 }
 fn consecutive(mut rows: Vec<Segment>) -> Vec<Segment> {
@@ -205,6 +209,20 @@ fn auto_grouping_never_changes_user_edited_text_and_honors_cancel() -> anyhow::R
     Ok(())
 }
 #[test]
+fn exact_times_are_a_setting_that_keeps_ocr_results() -> anyhow::Result<()> {
+    let usual = Settings::default();
+    let off = Settings {
+        fit_times: false,
+        ..usual.clone()
+    };
+    assert!(usual.fit_times && Settings::from_json_bytes(b"{}")?.fit_times);
+    assert_eq!(usual.ocr_cache_settings(), off.ocr_cache_settings());
+    assert_eq!(usual.worker_signature(), off.worker_signature());
+    assert!(!serde_json::to_string(&usual)?.contains("fit_times"));
+    assert!(!Settings::from_json_bytes(&serde_json::to_vec(&off)?)?.fit_times);
+    Ok(())
+}
+#[test]
 fn grouping_setting_does_not_invalidate_raw_ocr_cache() -> anyhow::Result<()> {
     let old = Settings::default();
     let off = Settings {
@@ -238,5 +256,33 @@ fn canonical_glyph_variants_join_without_rewriting_raw_candidates() -> anyhow::R
             .len(),
         2
     );
+    Ok(())
+}
+#[test]
+fn what_was_read_wins_over_the_mark_of_a_failure() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let [a, b, other] = ["a.png", "b.png", "c.png"].map(|n| temp.path().join(n));
+    image(&a, 20, false)?;
+    image(&b, 80, false)?;
+    image(&other, 20, true)?;
+    let c = AtomicBool::new(false);
+    let merged = |failed: &Path, count| {
+        let rows = consecutive(vec![
+            row(0., 1, TEXT, &a),
+            row(0., count, FAILED_TEXT, failed),
+            row(0., 1, TEXT, &a),
+        ]);
+        let rows = merge_repeated_segments(&rows, &c)?.segments;
+        anyhow::Ok(rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>())
+    };
+    // The same picture between two good readings, whatever is behind the letters.
+    assert_eq!(merged(&b, 1)?, [TEXT]);
+    // Another picture may hold another subtitle.
+    assert_eq!(merged(&other, 1)?, [TEXT, FAILED_TEXT, TEXT]);
+    assert_eq!(merged(&b, 5)?.len(), 3, "too long for a slip");
+    // Joined by hand, even if there are more failures.
+    let rows = consecutive(vec![row(0., 5, FAILED_TEXT, &a), row(0., 1, TEXT, &b)]);
+    let joined = merge_selected_segments(&rows, &[0, 1])?;
+    assert_eq!((joined.len(), joined[0].text.as_str()), (1, TEXT));
     Ok(())
 }

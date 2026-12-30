@@ -5,28 +5,39 @@ import json
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from importlib.metadata import version
-from backends import MANGA, PADDLE_VL, load_backend, vl_options
+from backends import MANGA, MODELS, PADDLES, download_source, load_backend, vl_options
+from detector import TextDetector, read_all, together
 
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 protocol = sys.stdout
 sys.stdout = sys.stderr
 engine = None
+detector = None
 info = None
+decoders = ThreadPoolExecutor(4)
+
+
+def picture(path):
+    from PIL import Image
+    with Image.open(path) as image:
+        image.load()
+        return image
 
 
 def dispatch(req):
-    global engine, info
+    global engine, detector, info
     op = req["op"]
     if op == "shutdown":
         return {"shutdown": True}
     if op == "init":
         model_id = req.get("model", MANGA)
-        if model_id not in (MANGA, PADDLE_VL):
+        if model_id not in MODELS:
             raise ValueError(f"Unsupported OCR model: {model_id}")
-        if model_id == PADDLE_VL:
+        if model_id in PADDLES:
             vl_options(req)
         import torch
         from transformers.utils import logging as hf_logging
@@ -40,13 +51,16 @@ def dispatch(req):
             raise RuntimeError(f"CUDA requested but unavailable: torch={torch.__version__}, CUDA build={torch.version.cuda}")
         device = "cuda" if available and want != "cpu" else "cpu"
         engine = None
+        detector = None
         info = None
         gc.collect()
         if available:
             torch.cuda.empty_cache()
-        local = snapshot_download(model_id, revision=req.get("revision", "main"),
-                                  allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken"])
+        revision, patterns = download_source(model_id, req.get("revision", "main"))
+        local = snapshot_download(model_id, revision=revision, allow_patterns=patterns)
         engine = load_backend(model_id, local, device, req)
+        outlined = bool(req.get("outlined_only"))
+        detector = TextDetector(outlined) if outlined or req.get("detect") or engine.needs_detection else None
         actual = str(next(engine.model.parameters()).device)
         if device == "cuda" and not actual.startswith("cuda"):
             raise RuntimeError(f"Expected CUDA model, got {actual}")
@@ -56,28 +70,31 @@ def dispatch(req):
                 "transformers_version": version("transformers"),
                 "gpu": torch.cuda.get_device_name(0) if available else "CPU",
                 "inference": {**engine.inference, "torch": torch.__version__,
-                              "transformers": version("transformers")},
+                              "transformers": version("transformers"),
+                              **({"detector": detector.identity} if detector else {})},
                 "capabilities": {"input": "cropped_text_image", "gpu": True,
                     "confidence": False, "max_concurrency": 1,
+                    "together": together(engine, detector),
                     "internal_grayscale": model_id == MANGA,
-                    "multiline_input": model_id == PADDLE_VL,
+                    "multiline_input": model_id != MANGA or engine.needs_detection,
                     "multiline_reliable": False}}
         return info
     if op == "ocr":
         if engine is None or info is None:
             raise RuntimeError("Initialize worker first")
         import torch
-        from PIL import Image
         cuda = info["device"].startswith("cuda")
         if cuda:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         start = time.perf_counter()
-        with Image.open(req["image"]) as image, torch.inference_mode():
-            text = engine.recognize(image)
+        images = list(decoders.map(picture, req["images"]))
+        with torch.inference_mode():
+            texts = read_all(engine, detector, images)
         if cuda:
             torch.cuda.synchronize()
-        return {"text": text, "elapsed_ms": (time.perf_counter()-start)*1000,
+        elapsed = (time.perf_counter()-start)*1000
+        return {"texts": texts, "elapsed_ms": elapsed/len(texts),
                 "confidence": None,
                 "peak_vram_mb": torch.cuda.max_memory_allocated()/1024**2 if cuda else None,
                 **info}
